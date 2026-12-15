@@ -9,6 +9,8 @@ export interface ArmEdgeInput {
   ey: number;
   /** expected half-width of the arm at the wrist, frame pixels */
   halfWidth: number;
+  /** expected growth of the half-width per pixel toward the elbow: large when the elbow is nearer the camera */
+  taper: number;
   /** how far toward the elbow to look, frame pixels */
   reach: number;
   /** how far the real width may be from the expected one: wide at first, tight once it is known */
@@ -39,37 +41,36 @@ const MIN_CONTRAST = 12;
  */
 const TONE = Float32Array.from({ length: 256 }, (_, v) => Math.sqrt(v * 255));
 const MIN_INLIERS = 6;
+/** tone distance from the middle of the arm at which what lies just inside an edge is hardly arm any more */
+const SAME_ARM = 55;
 
 /**
  * Finds both sides of the forearm. Scanlines are cast across the arm; on each side the strongest
- * colour step near the expected width is taken, then a straight line is fitted through each side's
- * steps so stray edges (shadows, background, veins) are outvoted. Needs no skin-colour model, so
- * sleeves and any skin tone work alike.
+ * colour step near the expected width is taken that still has the arm's own colour on its inner side,
+ * then a straight line is fitted through each side's steps so stray edges (shadows, background,
+ * veins) are outvoted. Needs no skin-colour model, so sleeves and any skin tone work alike.
  */
 export function findArmEdges(frame: FrameSampler, input: ArmEdgeInput): ArmEdges | null {
-  const { x, y, ex, ey, halfWidth, reach, tolerance } = input;
+  const { x, y, ex, ey, halfWidth, taper, reach, tolerance } = input;
   const s = frame.scale;
   const hw = halfWidth * s;
   if (hw < 4) return null;
   const nx = -ey;
   const ny = ex;
-  const win = clamp(Math.round(hw * 0.15), 2, 6);
-  const range: SearchRange = {
-    hw,
-    tolerance,
-    win,
-    min: Math.max(win + 1, Math.floor(hw * (1 - 1.7 * tolerance))),
-    max: Math.ceil(hw * (1 + 2.2 * tolerance)),
-  };
+  const range = searchRange(hw, tolerance);
+
+  const core = coreTone(frame, input);
+  if (!core) return null;
 
   const sides: Hit[][] = [[], []];
   for (let i = 0; i < SCANS; i++) {
     const along = (reach * s * i) / (SCANS - 1);
     const ox = x * s + ex * along;
     const oy = y * s + ey * along;
+    const here = searchRange(hw + taper * along, tolerance);
     for (const side of [0, 1]) {
       const dir = side ? -1 : 1;
-      const step = strongestStep(frame, ox, oy, nx * dir, ny * dir, range);
+      const step = strongestStep(frame, ox, oy, nx * dir, ny * dir, here, core);
       if (step) sides[side].push({ along, d: step.d * dir, contrast: step.contrast });
     }
   }
@@ -90,7 +91,7 @@ export function findArmEdges(frame: FrameSampler, input: ArmEdgeInput): ArmEdges
     offset: (right.at0 + left.at0) / 2 / s,
     slope: (right.slope + left.slope) / 2,
     halfWidth: arm.paired ? (right.at0 - left.at0) / 2 / s : null,
-    taper: (right.slope - left.slope) / 2,
+    taper: arm.paired ? (right.slope - left.slope) / 2 : taper,
     quality: arm.paired ? Math.min(right.quality, left.quality) : right.quality * 0.7,
     lines,
   };
@@ -144,8 +145,44 @@ interface SearchRange {
   max: number;
 }
 
-/** Walks outward from (ox, oy) and returns the best colour step, weighted by the expected width. */
-function strongestStep(f: FrameSampler, ox: number, oy: number, dx: number, dy: number, { hw, tolerance, win, min, max }: SearchRange) {
+function searchRange(hw: number, tolerance: number): SearchRange {
+  const win = clamp(Math.round(hw * 0.15), 2, 6);
+  return {
+    hw,
+    tolerance,
+    win,
+    min: Math.max(win + 1, Math.floor(hw * (1 - 1.7 * tolerance))),
+    max: Math.ceil(hw * (1 + 2.2 * tolerance)),
+  };
+}
+
+/** The tone along the middle of the arm, per channel; null when it is out of frame. */
+function coreTone(f: FrameSampler, { x, y, ex, ey, halfWidth, reach }: ArmEdgeInput) {
+  const tones: number[][] = [[], [], []];
+  for (let i = 0; i < SCANS; i++) {
+    const along = (reach * i) / (SCANS - 1);
+    for (const across of [-0.3, 0, 0.3]) {
+      const d = across * halfWidth;
+      const k = f.offset((x + ex * along - ey * d) * f.scale, (y + ey * along + ex * d) * f.scale);
+      if (k >= 0) tones.forEach((channel, c) => channel.push(TONE[f.rgba[k + c]]));
+    }
+  }
+  return tones[0].length ? tones.map(median) : null;
+}
+
+/**
+ * Walks outward from (ox, oy) and returns the best colour step, weighted by the expected width and by
+ * how much its inner side looks like the `core` of the arm.
+ */
+function strongestStep(
+  f: FrameSampler,
+  ox: number,
+  oy: number,
+  dx: number,
+  dy: number,
+  { hw, tolerance, win, min, max }: SearchRange,
+  core: number[],
+) {
   const from = min - win;
   const len = max + win - from + 1;
   // prefix sums of the colour profile, so each window mean is O(1)
@@ -163,14 +200,17 @@ function strongestStep(f: FrameSampler, ox: number, oy: number, dx: number, dy: 
   let bestScore = 0;
   for (let i = win; i + win <= usable; i++) {
     let sq = 0;
+    let foreign = 0;
     for (let c = 0; c < 3; c++) {
-      const step = (sum[(i + win) * 3 + c] - 2 * sum[i * 3 + c] + sum[(i - win) * 3 + c]) / win;
-      sq += step * step;
+      const inside = (sum[i * 3 + c] - sum[(i - win) * 3 + c]) / win;
+      const outside = (sum[(i + win) * 3 + c] - sum[i * 3 + c]) / win;
+      sq += (outside - inside) ** 2;
+      foreign += (inside - core[c]) ** 2;
     }
     const contrast = Math.sqrt(sq / 3);
     const d = from + i - 0.5;
     const off = (d / hw - 1) / tolerance;
-    const score = contrast * Math.exp(-0.5 * off * off);
+    const score = contrast * Math.exp(-0.5 * off * off - foreign / (3 * SAME_ARM ** 2));
     if (contrast >= MIN_CONTRAST && score > bestScore) {
       bestScore = score;
       best = { d, contrast };

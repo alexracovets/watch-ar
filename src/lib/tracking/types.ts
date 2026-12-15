@@ -19,4 +19,6 @@ export interface TrackedHand {
   wlm: Point3[];
   /** true when this is the user's real right hand */
   realRight: boolean;
+  /** this frame's label says otherwise: the landmarks are then fitted to a mirrored hand, and wrong */
+  mislabelled: boolean;
 }

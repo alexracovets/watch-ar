@@ -1,4 +1,4 @@
-// Trains the two networks of src/lib/tracking/wrist-net.ts on the views made by generate.mjs and
+// Trains the three networks of src/lib/tracking/wrist-net.ts on the views made by generate.mjs and
 // writes their weights. `features` must prepare the landmarks exactly as `normalise` does there.
 import fs from 'node:fs';import { palmScale } from '@/lib/tracking/palm-fit';
 const DATA=new URL('./data/',import.meta.url);const files=fs.readdirSync(DATA).filter(f=>/^d\d+\.json$/.test(f));const rows=(v:boolean)=>files.filter(f=>(+f.match(/\d+/)![0]%10===3)===v).flatMap(f=>JSON.parse(fs.readFileSync(new URL(f,DATA),'utf8')) as number[][]);
@@ -27,5 +27,15 @@ const R=(v:number[])=>[.5,.75,.9,.95].map(p=>q(v,p).toFixed(1)).join('/');consol
 const lab=(s:any)=>{const F=features(P(s.r,13),P(s.r,76),s.r[1]===1);return F.f;};const ys=(s:any)=>[s.r[0]===s.r[1]?1:0];const mu2=mu,nz2=nz;const net2=new Net([n,24,1]);const bal=tr.filter(s=>ys(s)[0]===0);console.log('wrong labels',bal.length,'of',tr.length);const T2=[...tr,...Array(5).fill(bal).flat()];
 train(net2,T2.map(s=>nz2(lab(s))),T2.map(ys),(o,y,g)=>{const p=1/(1+Math.exp(-o[0]));g[0]=p-y[0];return-Math.log(Math.max(1e-9,y[0]?p:1-p));},Math.round(EP*.5),1e-3,.1);
 let a=0,b=0,c=0,d=0;for(const s of va){const p=net2.fwd(nz2(lab(s)))[0]>0;if(ys(s)[0]){a++;if(p)b++;}else{c++;if(!p)d++;}}console.log(`side check: right labels kept ${(100*b/a).toFixed(1)}%, wrong labels caught ${(100*d/c).toFixed(1)}% of ${c}`);
+// Orientation: from the metric landmarks only, and with some real hands among the rendered ones.
+// Their turn was judged by eye (±10°), so they only teach the turn, and carry little weight: with more,
+// the network learns them by heart.
+const IMAGE=60,REAL_SHARE=400;const unit=(v:number[])=>{const l=Math.hypot(...v);return v.map(c=>c/l);};
+const basis=(arm:number[])=>{const a=unit(arm),d=-a[2];const front=unit([-a[0]*d,-a[1]*d,-1-a[2]*d]);const side=[a[1]*front[2]-a[2]*front[1],a[2]*front[0]-a[0]*front[2],a[0]*front[1]-a[1]*front[0]];return{front,side};};
+const metric=(x:number[])=>Float64Array.from(x.slice(IMAGE),(v,k)=>Math.max(-6,Math.min(6,(v-mu[IMAGE+k])/sg[IMAGE+k])));
+const real=(JSON.parse(fs.readFileSync(new URL('./real-poses.json',import.meta.url),'utf8')) as {pose:string;turn:number;right:boolean;lm:number[][];wl:number[][]}[]);const perPose:Record<string,number>={};real.forEach(r=>perPose[r.pose]=(perPose[r.pose]??0)+1);
+const X3=tr.map(s=>metric(s.x)),Y3:any[]=tr.map(s=>s.y);for(const r of real)for(let k=Math.max(1,Math.round(REAL_SHARE/perPose[r.pose]));k>0;k--){X3.push(metric(features(r.lm,r.wl,r.right).f));Y3.push({turn:(r.right?1:-1)*r.turn/D});}
+const net3=new Net([60,56,32,6]);train(net3,X3,Y3,((o:Float64Array,y:any,g:Float64Array)=>{const known=Array.isArray(y);const {front,side}=known?{front:[],side:[]}:basis([o[0],o[1],o[2]]);let L=0;for(let k=known?0:3;k<6;k++){const want=known?y[k]:front[k-3]*Math.cos(y.turn)+side[k-3]*Math.sin(y.turn);const e=o[k]-want,w=k<3?1:2,a=Math.abs(e);L+=w*(a<.3?e*e/2:.3*(a-.15));g[k]=w*Math.max(-.3,Math.min(.3,e));}return L;}) as any,Math.round(EP*.5),2e-3,.08);
+const E3=va.map(s=>{const o=[...net3.fwd(metric(s.x))];return ad(turnOf(o.slice(0,3),o.slice(3,6)),turnOf(s.y.slice(0,3),s.y.slice(3,6)));});console.log('orientation network, turn error (median/75%/90%/95%)',R(E3));
 const pack=(N:Net)=>N.W.map((w,l)=>{const all=[...w,...N.B[l]];const step=Math.max(...all.map(Math.abs))/32767;return{inputs:N.d[l],outputs:N.d[l+1],step:+step.toPrecision(8),data:Buffer.from(new Int16Array(all.map(v=>Math.round(v/step))).buffer).toString('base64')};});
-fs.writeFileSync(new URL('../../src/lib/tracking/wrist-net.weights.json',import.meta.url),JSON.stringify({mean:[...mu].map(v=>+v.toFixed(4)),deviation:[...sg].map(v=>+v.toFixed(4)),pose:pack(net),side:pack(net2)})+'\n');
+fs.writeFileSync(new URL('../../src/lib/tracking/wrist-net.weights.json',import.meta.url),JSON.stringify({mean:[...mu].map(v=>+v.toFixed(4)),deviation:[...sg].map(v=>+v.toFixed(4)),orientation:{mean:[...mu.slice(IMAGE)].map(v=>+v.toFixed(4)),deviation:[...sg.slice(IMAGE)].map(v=>+v.toFixed(4)),layers:pack(net3)},pose:pack(net),side:pack(net2)})+'\n');

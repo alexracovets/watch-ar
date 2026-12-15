@@ -29,6 +29,8 @@ const ITERATIONS = 10;
 /** residual (grey levels) at which a pixel counts half: occlusions and background drop out */
 const ROBUST = 14;
 const MIN_SAMPLES = 120;
+/** the correlation when less than that is in the frame */
+const UNSEEN = -1;
 /** share of the width that is safely within the arm's outline */
 const INSIDE = 0.7;
 
@@ -97,10 +99,13 @@ export class Patch {
   /**
    * How alike the inside of the patch is after alignment, −1..1. The full score is mostly outline, and
    * an arm keeps its outline when it turns; its inside does not stay the same. Looks at a coarse level,
-   * where camera noise has averaged out.
+   * where camera noise has averaged out, and only behind the centre: in front of it is the hand, which
+   * also looks different when it merely bends. Close up, when too little of the arm is in the frame,
+   * the hand has to do.
    */
   likeness(pyramid: GrayLevel[], warp: Warp) {
-    return this.correlation(pyramid[2], 2, warp, INSIDE);
+    const arm = this.correlation(pyramid[2], 2, warp, INSIDE, true);
+    return arm === UNSEEN ? this.correlation(pyramid[2], 2, warp, INSIDE) : arm;
   }
 
   /** One Gauss-Newton step; returns how far the patch moved (low-res px), or null if it is off-frame. */
@@ -169,12 +174,14 @@ export class Patch {
     return Math.abs(d[0]) + Math.abs(d[1]) + Math.abs(d[2]) + Math.abs(d[3]);
   }
 
-  /** @param inside only the middle columns, this share of them */
-  private correlation(img: GrayLevel, l: number, w: Warp, inside = 1) {
+  /** @param inside only the middle columns, this share of them; @param behind only the rows behind the centre */
+  private correlation(img: GrayLevel, l: number, w: Warp, inside = 1, behind = false) {
     const T = this.values[l];
     let n = 0, si = 0, st = 0, sii = 0, stt = 0, sit = 0;
     const skip = Math.round((ACROSS * (1 - inside)) / 2);
-    for (let i = 0; i < T.length; i++) {
+    const { back, front } = this.region;
+    const end = behind ? Math.round((ALONG * -back) / (front - back)) * ACROSS : SAMPLES;
+    for (let i = 0; i < end; i++) {
       const column = i % ACROSS;
       if (column < skip || column >= ACROSS - skip) continue;
       const v = bilinear(img, toLevel(warpX(w, this.px[i], this.py[i]), l), toLevel(warpY(w, this.px[i], this.py[i]), l));
@@ -183,7 +190,7 @@ export class Patch {
       n++;
       si += v; st += t; sii += v * v; stt += t * t; sit += v * t;
     }
-    if (n < MIN_SAMPLES) return -1;
+    if (n < MIN_SAMPLES) return UNSEEN;
     const vi = sii - (si * si) / n;
     const vt = stt - (st * st) / n;
     if (vi < n || vt < n) return 0; // no texture at all: the match means nothing

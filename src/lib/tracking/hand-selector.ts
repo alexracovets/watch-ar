@@ -64,11 +64,8 @@ export class HandSelector {
     const signed = (right ? 1 : -1) * (2 * confidence - 1);
     // a new hand starts with one frame's evidence, so a wrong first label is corrected quickly
     this.vote = same ? clamp(this.vote + signed, -VOTE_CAP, VOTE_CAP) : signed;
-    return {
-      lm: result.landmarks[best],
-      wlm: result.worldLandmarks[best],
-      // a chosen side is the user's word against the model's
-      realRight: pref === 'any' ? this.vote > 0 : pref === 'right',
-    };
+    // a chosen side is the user's word against the model's
+    const realRight = pref === 'any' ? this.vote > 0 : pref === 'right';
+    return { lm: result.landmarks[best], wlm: result.worldLandmarks[best], realRight, mislabelled: right !== realRight };
   }
 }
