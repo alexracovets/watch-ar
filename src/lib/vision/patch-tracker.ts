@@ -29,6 +29,8 @@ const ITERATIONS = 10;
 /** residual (grey levels) at which a pixel counts half: occlusions and background drop out */
 const ROBUST = 14;
 const MIN_SAMPLES = 120;
+/** share of the width that is safely within the arm's outline */
+const INSIDE = 0.7;
 
 /** scratch space of `refine`: where each sample lands in the image, and how far off it is */
 const atX = new Float64Array(SAMPLES);
@@ -90,6 +92,15 @@ export class Patch {
       }
     }
     return { warp: w, score: this.correlation(pyramid[1], 1, w) };
+  }
+
+  /**
+   * How alike the inside of the patch is after alignment, −1..1. The full score is mostly outline, and
+   * an arm keeps its outline when it turns; its inside does not stay the same. Looks at a coarse level,
+   * where camera noise has averaged out.
+   */
+  likeness(pyramid: GrayLevel[], warp: Warp) {
+    return this.correlation(pyramid[2], 2, warp, INSIDE);
   }
 
   /** One Gauss-Newton step; returns how far the patch moved (low-res px), or null if it is off-frame. */
@@ -158,10 +169,14 @@ export class Patch {
     return Math.abs(d[0]) + Math.abs(d[1]) + Math.abs(d[2]) + Math.abs(d[3]);
   }
 
-  private correlation(img: GrayLevel, l: number, w: Warp) {
+  /** @param inside only the middle columns, this share of them */
+  private correlation(img: GrayLevel, l: number, w: Warp, inside = 1) {
     const T = this.values[l];
     let n = 0, si = 0, st = 0, sii = 0, stt = 0, sit = 0;
+    const skip = Math.round((ACROSS * (1 - inside)) / 2);
     for (let i = 0; i < T.length; i++) {
+      const column = i % ACROSS;
+      if (column < skip || column >= ACROSS - skip) continue;
       const v = bilinear(img, toLevel(warpX(w, this.px[i], this.py[i]), l), toLevel(warpY(w, this.px[i], this.py[i]), l));
       const t = T[i];
       if (Number.isNaN(v) || Number.isNaN(t)) continue;

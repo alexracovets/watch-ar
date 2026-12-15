@@ -42,7 +42,7 @@ export function TrackingDriver({ tracking, debugCanvasRef }: TrackingDriverProps
     const L = loop.current;
 
     // 1) track
-    const next = source.next(now, tracker.state === null);
+    const next = source.next(now, tracker.searching);
     const { width, height, pixels } = source;
     if (next) {
       L.fpsN++;

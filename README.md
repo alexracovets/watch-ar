@@ -85,8 +85,11 @@ length away, which gives a wrist held close the perspective it has in life.
 - **Absolute measurements**: MediaPipe hand landmarks, and the two edges of the forearm
   (`arm-edges`), which give its centre line, direction (also with a bent wrist) and width.
 
-Motion carries the pose, measurements correct it. When the hand is lost, the pose is re-anchored
-to the last good view of the arm; when the arm is lost too, it is held briefly and faded out.
+Motion carries the pose, measurements correct it. When the hand is lost, the watch stays only as long
+as the skin looks as it did when the hand was last seen (`ArmMotion.reanchor`): the arm may come
+nearer or move, but once it turns, nothing tells by how much, so the watch fades out rather than show
+the wrong side. The next look at the hand then starts afresh.
+
 `HandDetector` helps MediaPipe where it is weak: a dark frame is brightened (`shadow-lift`), and
 while no wrist is followed, every other frame is searched in a zoomed-out copy, which finds hands
 too close to fit the picture. The image on screen is untouched. It runs in a worker (`DetectorClient`) and

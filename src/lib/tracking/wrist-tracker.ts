@@ -53,9 +53,13 @@ interface LandmarkFix {
 }
 
 /** keep the watch on its last pose this long before fading it out */
-const HOLD_MS = 700;
+const HOLD_MS = 500;
 /** …but not when it was last seen leaving the frame */
 const HOLD_AT_EDGE_MS = 80;
+/** …nor when the arm is still there, but showing a side nobody knows */
+const HOLD_TURNED_MS = 180;
+/** after this long without knowing how the wrist is turned, the next look at the hand starts afresh */
+const FORGET_MS = 120;
 const FADE_OUT_MS = 350;
 const FADE_IN_MS = 150;
 /** a landmark jump (in hand lengths) that the image motion contradicts must persist this many frames */
@@ -65,6 +69,15 @@ const JUMP_FRAMES = 4;
 const SWITCH_FRAMES = 20;
 /** correct the pose by at most this much time at once, so a slow detector does not make it twitch */
 const MAX_FIX_S = 0.05;
+/**
+ * How alike the skin must look to the last view of the hand for the arm not to have turned: coming
+ * nearer leaves 0.99, the first degrees of a turn already take it below 0.97. A little less will do
+ * if the arm's width fits as well.
+ */
+const SAME_SKIN = 0.975;
+const SIMILAR_SKIN = 0.93;
+/** how far the arm's visible width may be off for it to still be seen from the same side */
+const WIDTH_TOLERANCE = 1.15;
 /** share of the palm that must be in the frame for its landmarks to correct a known pose */
 const MIN_TRUST = 0.6;
 const MIN_EDGE_QUALITY = 0.35;
@@ -114,6 +127,8 @@ export class WristTracker {
   private submitted: GrayLevel[] | null = null;
   private lastGood = 0;
   private atEdge = false;
+  /** the arm is followed, but how it is turned is not known */
+  private turned = false;
   private jumps = 0;
   private elsewhere = 0;
   /** the palm has been inside the frame since this wrist was picked up */
@@ -153,6 +168,11 @@ export class WristTracker {
   get size() {
     const { autoFit, halfWidth, thick } = this.options;
     return autoFit ? this.gauge.size : { a: halfWidth, b: halfWidth * thick };
+  }
+
+  /** No hand is followed, or it can only be guessed how it is turned: look for it in every way. */
+  get searching() {
+    return this.state === null || this.lastTime > this.lastGood;
   }
 
   /** Advance by one new video frame. */
@@ -201,24 +221,41 @@ export class WristTracker {
     // between two answers of the detector, the image motion speaks for the hand
     const coasting = !result && moved && this.basis === 'hand';
     const anchored = followed && !fix && !coasting ? this.motion.reanchor(pixels, followed) : null;
-    if (anchored) this.state = anchored;
+    if (anchored) this.state = anchored.state;
+    const anchoredScale = anchored?.state.pxPerMeter;
     this.edges = this.state && options.autoFit && (fix || moved) ? this.applyEdges(this.state, pixels, fix, dt) : null;
 
+    // Without the hand, the pose is only known as long as the arm looks as it did when the hand was
+    // last seen. Once it has turned, nothing tells by how much: no watch is better than a wrong one.
     const { state } = this;
-    const onArm = moved && (anchored || this.edges) && state && this.motion.looksLikeArm(pixels, state);
-    this.basis = fix || coasting ? 'hand' : onArm ? 'image' : 'hold';
+    const sameSide =
+      anchored &&
+      anchoredScale &&
+      state &&
+      (anchored.likeness > SAME_SKIN || (anchored.likeness > SIMILAR_SKIN && this.hasWidth(state.turn, anchoredScale)));
+    const sameView = sameSide && this.motion.looksLikeArm(pixels, state);
+    this.basis = fix || coasting ? 'hand' : sameView ? 'image' : 'hold';
     if (this.basis === 'hold') {
-      this.state = before;
+      // keep up with the arm, but not with its size: while it turns, that cannot be told
+      if (before && state && moved) this.state = { ...state, pxPerMeter: before.pxPerMeter };
+      else this.state = before;
+      this.turned = moved;
     } else if (state) {
       // distance from the wrist to the nearest frame edge, in wrist half-widths; < 0 outside
       const { x, y, pxPerMeter } = state;
       const clearance = Math.min(x, y, width - x, height - y) / (this.size.a * pxPerMeter);
       this.atEdge = clearance < 1;
       if (clearance > -1) this.lastGood = time;
-      // without landmarks the keyframe is the anchor: replace it only once it no longer matches
-      if (!anchored) this.motion.remember(pixels, state, this.size.a, time, this.basis === 'hand');
+      this.motion.remember(pixels, state, this.size.a, time, this.basis === 'hand');
     }
     this.updateOpacity(time, dt);
+  }
+
+  /** Is the visible arm as wide as it should be, turned like this and seen at this scale? */
+  private hasWidth(turn: number, pxPerMeter: number) {
+    if (!this.edges?.halfWidth) return false;
+    const ratio = this.edges.halfWidth / pxPerMeter / this.gauge.visibleHalfWidth(turn);
+    return Math.abs(Math.log(ratio)) < Math.log(WIDTH_TOLERANCE);
   }
 
   private configure(options: WristTrackerOptions) {
@@ -260,7 +297,7 @@ export class WristTracker {
     if (m.trust >= MIN_TRUST) this.seenWhole = true;
     else if (this.seenWhole || m.trust === 0) return null;
     const side = hand.realRight ? 'right' : 'left';
-    if (!state) {
+    if (!state || (!moved && time - this.lastGood > FORGET_MS) || time - this.lastGood > 2 * FORGET_MS) {
       this.side = side;
       this.turn.start(m.turn);
       this.state = { ...m, pitch: this.pitchFilter.filter(m.pitch, time) };
@@ -327,7 +364,7 @@ export class WristTracker {
     // is: steadier than the landmarks at an angle, and all there is without them. But not while it
     // turns, when the width changes for another reason.
     const now = this.gauge.visibleHalfWidth(state.turn);
-    state.pxPerMeter *= Math.pow(clamp(width / now, 0.8, 1.25), k * confidence * calm);
+    if (fix || this.basis !== 'hold') state.pxPerMeter *= Math.pow(clamp(width / now, 0.8, 1.25), k * confidence * calm);
     return edges;
   }
 
@@ -360,7 +397,7 @@ export class WristTracker {
   }
 
   private updateOpacity(time: number, dt: number) {
-    const show = this.state !== null && time - this.lastGood < (this.atEdge ? HOLD_AT_EDGE_MS : HOLD_MS);
+    const show = this.state !== null && time - this.lastGood < (this.atEdge ? HOLD_AT_EDGE_MS : this.turned ? HOLD_TURNED_MS : HOLD_MS);
     this.opacity = clamp(this.opacity + dt * 1000 * (show ? 1 / FADE_IN_MS : -1 / FADE_OUT_MS), 0, 1);
     if (!show && this.opacity === 0) this.release();
   }

@@ -10,6 +10,8 @@ const ANCHOR_OK = 0.75;
 /** the arm cannot get nearer or farther by more than this between two frames */
 const MAX_ZOOM = 1.33;
 const KEYFRAME_MS = 400;
+/** a keyframe seen from this much nearer or farther is too coarse to compare with */
+const RENEW_ZOOM = 1.3;
 /** RGB distance between the followed arm and the keyframe's arm that means "not the arm any more" */
 const MAX_COLOR_SHIFT = 45;
 
@@ -43,8 +45,11 @@ export class ArmMotion {
     return warped(state, warp, frame.scale);
   }
 
-  /** The pose according to the keyframe; null if the arm no longer looks like it. */
-  reanchor(frame: FrameSampler, state: WristState): WristState | null {
+  /**
+   * The pose according to the keyframe, and how alike the skin looks (−1..1); null if the arm was not
+   * found again.
+   */
+  reanchor(frame: FrameSampler, state: WristState): { state: WristState; likeness: number } | null {
     const key = this.keyframe;
     if (!key) return null;
     const zoom = state.pxPerMeter / key.state.pxPerMeter;
@@ -58,7 +63,10 @@ export class ArmMotion {
     };
     const { warp, score } = key.patch.align(frame.gray, init, 1);
     if (score < ANCHOR_OK) return null;
-    return { ...warped(key.state, warp, frame.scale), turn: state.turn, pitch: state.pitch };
+    return {
+      state: { ...warped(key.state, warp, frame.scale), turn: state.turn, pitch: state.pitch },
+      likeness: key.patch.likeness(frame.gray, warp),
+    };
   }
 
   /** Is there still an arm under the pose, going by its colour? */
@@ -70,13 +78,15 @@ export class ArmMotion {
 
   /**
    * Make this view the keyframe, if the current one is due for replacement.
-   * @param trusted the hand itself was seen; otherwise the old colour is kept as the reference, or a
-   * slow slide onto the background would go unnoticed
+   * @param handSeen the pose comes from the hand itself; otherwise from the keyframe, which then is
+   * only replaced when the arm has come much nearer, and passes its colour on, or a slow slide onto
+   * the background would go unnoticed
    */
-  remember(frame: FrameSampler, state: WristState, halfWidth: number, time: number, trusted: boolean) {
+  remember(frame: FrameSampler, state: WristState, halfWidth: number, time: number, handSeen: boolean) {
     const key = this.keyframe;
     if (key && time - key.time < KEYFRAME_MS) return;
-    const color = key && !trusted ? key.color : armColor(frame, state);
+    if (key && !handSeen && Math.abs(Math.log(state.pxPerMeter / key.state.pxPerMeter)) < Math.log(RENEW_ZOOM)) return;
+    const color = key && !handSeen ? key.color : armColor(frame, state);
     if (!color) return;
     this.keyframe = {
       patch: new Patch(frame.gray, armRegion(frame, state, halfWidth)),
