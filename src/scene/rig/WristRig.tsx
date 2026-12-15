@@ -13,7 +13,7 @@ export function WristRig({ tracking, children }: { tracking: TrackingFrame; chil
   useFrame(() => {
     const g = rig.current;
     if (!g) return;
-    g.visible = tracking.visible;
+    g.visible = tracking.tracker.opacity > 0;
     g.matrix.copy(tracking.rigMatrix);
     g.matrixWorldNeedsUpdate = true;
   });

@@ -36,9 +36,9 @@ src/
   hooks/                  React hooks (thumbnails, keyboard, URL params, sizing)
   config/                 control definitions the UI is generated from
   lib/                    framework-free logic
-    tracking/             MediaPipe setup, One-Euro smoothing, wrist-pose solver
-    vision/               arm-silhouette fit, light estimate, debug overlay
-    watches/              catalogue, GLB loading, band fit, thumbnails
+    tracking/             the wrist: hand selection, pose, size, and the tracker that fuses it all
+    vision/               pixels only: frame sampling, patch motion, arm edges, light estimate
+    watches/              catalogue, GLB loading, strap/case fit, thumbnails
     media/                frame source (webcam stream or demo hand)
     demo/                 synthetic hand
 ```
@@ -62,19 +62,62 @@ molecule rather than using them raw in organisms where a reusable piece makes se
 
 The per-frame path never goes through React state:
 
+The canvas renders on demand: `FrameClock` asks for one render per video frame (and after a settings
+change), not per screen refresh.
+
 1. `TrackingDriver` (`useFrame`, priority −1) reads settings with `useTryOnStore.getState()`,
-   runs detection → One-Euro smoothing → wrist pose → arm-silhouette fit, and writes the rig
-   transform into a shared `TrackingFrame` object.
+   takes the next video frame, updates the `WristTracker` and writes the rig transform into a
+   shared `TrackingFrame` object.
 2. `WristRig`, `WatchModel`, `ArmOccluder`, `ContactShadow` and `SceneLights` read that object in
    their own `useFrame` and update three.js objects directly.
 3. HUD stats (fps, tracked hand) are pushed to the store at most twice a second or on change.
 
-The camera is orthographic in video pixels (`FrameCamera`, `manual`), so the 3D overlay lines up
-with the video regardless of the canvas' CSS size.
+The picture plane of the camera (z = 0) is the video frame in pixels (`FrameCamera`, `manual`), so the
+3D overlay lines up with the video regardless of the canvas' CSS size; the camera stands one focal
+length away, which gives a wrist held close the perspective it has in life.
+
+### Wrist tracking
+
+`WristTracker` fuses two kinds of evidence on every new video frame:
+
+- **Image motion** (`arm-motion`): how the forearm's pixels moved since the last frame. Precise
+  and lag-free, and it keeps working when the fingers are out of frame, but it drifts.
+- **Absolute measurements**: MediaPipe hand landmarks, and the two edges of the forearm
+  (`arm-edges`), which give its centre line, direction (also with a bent wrist) and width.
+
+Motion carries the pose, measurements correct it. When the hand is lost, the pose is re-anchored
+to the last good view of the arm; when the arm is lost too, it is held briefly and faded out.
+`HandDetector` helps MediaPipe where it is weak: a dark frame is brightened (`shadow-lift`), and
+while no wrist is followed, every other frame is searched in a zoomed-out copy, which finds hands
+too close to fit the picture. The image on screen is untouched. It runs in a worker (`DetectorClient`) and
+may answer some frames late: the picture never waits, the image motion carries the pose meanwhile and
+moves the late answer to where the arm is now. Rotation about the arm comes from the landmarks only, so it is frozen while the hand is out of
+frame. With **Landmarks** on, the label at the wrist shows the current basis: `hand`, `image` or
+`hold`.
+
+### Test clips
+
+With **Landmarks** on, *Record clip* saves 10 seconds of the plain camera picture and *Open clip*
+tracks such a video instead of the camera, on a loop. The line at the bottom of the picture sums up
+the session: how often the watch was shown, what the pose rested on, and how much it twitched. Compare
+it on the same clips before and after changing the tracker.
+
+### Sizing
+
+Scale comes from the palm (`palm-fit`): it is rigid, so fitting a fixed template to its five
+landmarks gives pixels per metre at any viewing angle, unlike MediaPipe's own metric landmarks,
+which change size as the hand turns. Once the wrist's width is known, the visible arm edges refine
+it.
+
+`WristGauge` accumulates the measured width into a stable wrist cross-section. The strap is bent
+onto it in the vertex shader, while the case keeps its real size in millimetres. One camera cannot
+measure absolute size, so the circumference in the HUD is an estimate; "I know my wrist size"
+replaces it with the real one.
 
 ### Adding a watch
 
 Add an entry to `WATCHES` in `src/lib/watches/catalog.ts` and put the GLB in
 `public/models/watches/`. The fit spec says which model axis runs across the wrist, along the
 arm and out of the face, where the band loop's centre is, and its inner half-width/half-height;
-the band loop is then scaled onto the measured wrist.
+the band loop is then bent onto the measured wrist. `mmPerUnit` sets the real size: the case
+diameter in millimetres divided by its diameter in model units.

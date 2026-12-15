@@ -8,20 +8,23 @@ import { createShadowBand } from './wrist-surfaces';
 
 interface ContactShadowProps {
   tracking: TrackingFrame;
-  /** strap width along the arm, in rig units */
-  strapWidth: () => number;
+  /** strap width, case length and position along the arm, in rig units */
+  footprint: () => { strap: number; case: number; centre: number };
 }
 
-export function ContactShadow({ tracking, strapWidth }: ContactShadowProps) {
+export function ContactShadow({ tracking, footprint }: ContactShadowProps) {
   const { geometry, material } = useMemo(() => createShadowBand(), []);
   useEffect(() => () => { geometry.dispose(); material.dispose(); }, [geometry, material]);
 
   useFrame(() => {
     const u = material.uniforms;
-    const w = strapWidth();
+    const size = footprint();
     u.uB.value = tracking.thick;
-    u.uStrap.value = w;
-    u.uW.value = w + 0.6;
+    u.uTaper.value = tracking.tracker.taper;
+    u.uCentre.value = size.centre;
+    u.uStrap.value = size.strap;
+    u.uCase.value = size.case;
+    u.uW.value = Math.max(size.strap, size.case) + 0.6;
     u.uStrength.value = useTryOnStore.getState().watch.shadow;
   });
 

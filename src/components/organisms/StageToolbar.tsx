@@ -1,6 +1,7 @@
 'use client';
 
-import { CameraIcon, HandIcon, VideoIcon } from 'lucide-react';
+import { useRef } from 'react';
+import { CameraIcon, CircleIcon, FilmIcon, HandIcon, VideoIcon } from 'lucide-react';
 import { HintButton } from '@/components/molecules/HintButton';
 import { SelectField } from '@/components/molecules/SelectField';
 import { SwitchField } from '@/components/molecules/SwitchField';
@@ -13,7 +14,9 @@ export function StageToolbar() {
   const cameras = useTryOnStore((s) => s.cameras);
   const cameraId = useTryOnStore((s) => s.cameraId);
   const view = useTryOnStore((s) => s.view);
-  const { snapshot, toggleMode, startCamera, setView } = useTryOnStore.getState();
+  const recording = useTryOnStore((s) => s.recording);
+  const clipInput = useRef<HTMLInputElement>(null);
+  const { snapshot, toggleMode, startCamera, startClip, recordClip, setView } = useTryOnStore.getState();
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -37,6 +40,32 @@ export function StageToolbar() {
       <Separator orientation="vertical" className="mx-1 h-6!" />
       <SwitchField label="Landmarks" checked={view.debug} onCheckedChange={(debug) => setView({ debug })} />
       <SwitchField label="Mirror" checked={view.mirror} onCheckedChange={(mirror) => setView({ mirror })} />
+      {view.debug && (
+        <>
+          <HintButton
+            hint="Save 10 seconds of the plain camera picture"
+            variant="outline"
+            onClick={() => void recordClip()}
+            disabled={mode !== 'camera' || recording}
+          >
+            <CircleIcon data-icon="inline-start" /> Record clip
+          </HintButton>
+          <HintButton hint="Track a recorded video" variant="outline" onClick={() => clipInput.current?.click()}>
+            <FilmIcon data-icon="inline-start" /> Open clip
+          </HintButton>
+          <input
+            ref={clipInput}
+            type="file"
+            accept="video/*"
+            className="hidden"
+            onChange={({ target }) => {
+              const file = target.files?.[0];
+              if (file) void startClip(file);
+              target.value = ''; // so the same clip can be opened again
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }

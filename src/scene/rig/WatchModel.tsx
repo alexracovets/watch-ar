@@ -10,8 +10,10 @@ import { useTryOnStore } from '@/store/tryon-store';
 import type { TrackingFrame } from '../tracking-frame';
 import { ContactShadow } from './ContactShadow';
 import { useRoomEnvMap } from './use-env-map';
+import { armGirth } from './wrist-surfaces';
 
 const deg = THREE.MathUtils.degToRad;
+const NO_TINT: [number, number, number] = [1, 1, 1];
 
 /** The selected watch (suspends while its GLB loads) and its contact shadow, placed on the wrist. */
 export function WatchModel({ def, tracking }: { def: WatchDef; tracking: TrackingFrame }) {
@@ -32,16 +34,25 @@ export function WatchModel({ def, tracking }: { def: WatchDef; tracking: Trackin
     if (!g) return;
     const w = useTryOnStore.getState().watch;
     g.visible = w.enabled;
-    g.position.set(0, -w.position * tracking.along2local, 0);
+    const y = -w.position * tracking.along2local;
+    g.position.set(0, y, 0);
     g.rotation.set(deg(w.tilt), deg(w.rotation), 0, 'YXZ');
-    watch.place({ thick: tracking.thick, snug: w.snug, size: w.size, flip: tracking.flipCrown });
+    watch.place({
+      thick: tracking.thick,
+      halfWidthMm: tracking.halfWidthMm,
+      girth: armGirth(tracking.tracker.taper, y),
+      snug: w.snug,
+      size: w.size,
+      flip: tracking.flipCrown,
+    });
     watch.setEnvIntensity(tracking.lightK);
+    watch.setTint(w.autoLight ? tracking.light.tint : NO_TINT);
   });
 
   return (
     <group ref={placement}>
       <primitive object={watch.group} />
-      <ContactShadow tracking={tracking} strapWidth={() => watch.strapWidth} />
+      <ContactShadow tracking={tracking} footprint={() => ({ ...watch.footprint, centre: placement.current?.position.y ?? 0 })} />
     </group>
   );
 }

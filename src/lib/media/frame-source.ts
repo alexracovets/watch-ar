@@ -1,10 +1,10 @@
 import * as THREE from 'three';
-import type { HandLandmarker } from '@mediapipe/tasks-vision';
 import { DemoHand } from '@/lib/demo/demo-hand';
-import { confidenceOptions, createHandLandmarker } from '@/lib/tracking/hand-landmarker';
-import type { HandResult } from '@/lib/tracking/types';
+import { DetectorClient } from '@/lib/tracking/detector-client';
+import type { Detection } from '@/lib/tracking/wrist-tracker';
+import { FrameSampler } from '@/lib/vision/frame-sampler';
 
-export type SourceMode = 'camera' | 'demo';
+export type SourceMode = 'camera' | 'clip' | 'demo';
 
 export interface CameraInfo {
   id: string;
@@ -12,56 +12,62 @@ export interface CameraInfo {
 }
 
 /**
- * Owns the frame source: the webcam stream (+ MediaPipe landmarker) or the synthetic demo hand.
+ * Owns the frame source: the webcam, a recorded clip (both with the hand detector), or the synthetic
+ * demo hand.
+ * Every camera frame is copied once, and that copy is tracked, measured and shown: reading the
+ * live video separately for each would let it advance in between, and the watch would trail it.
  * Lives outside React: the render loop reads it every frame, React only drives start/stop.
  */
 export class FrameSource {
   readonly video: HTMLVideoElement;
   readonly demo: DemoHand;
-  readonly videoTexture: THREE.VideoTexture;
-  readonly demoTexture: THREE.CanvasTexture;
 
   mode: SourceMode | null = null;
   width = 1280;
   height = 720;
+  /** low-res pixels of the frame `next` returned last */
+  readonly pixels = new FrameSampler();
 
+  private readonly cameraCanvas: HTMLCanvasElement;
+  private readonly cameraCtx: CanvasRenderingContext2D;
+  private cameraTexture: THREE.CanvasTexture;
+  private readonly demoTexture: THREE.CanvasTexture;
   private stream: MediaStream | null = null;
-  private landmarker: HandLandmarker | null = null;
-  private landmarkerPending: Promise<HandLandmarker> | null = null;
+  private detector: DetectorClient | null = null;
+  private detectorPending: Promise<DetectorClient> | null = null;
   private lastVideoTime = -1;
-  private lastResult: HandResult | null = null;
+  private clipUrl: string | null = null;
 
   constructor() {
     this.video = document.createElement('video');
     this.video.playsInline = true;
     this.video.muted = true;
     this.demo = new DemoHand(1280, 720);
-    this.videoTexture = new THREE.VideoTexture(this.video);
-    this.videoTexture.colorSpace = THREE.SRGBColorSpace;
-    this.demoTexture = new THREE.CanvasTexture(this.demo.canvas);
-    this.demoTexture.colorSpace = THREE.SRGBColorSpace;
-  }
-
-  /** the image the tracker sees, for pixel sampling */
-  get image(): CanvasImageSource {
-    return this.mode === 'camera' ? this.video : this.demo.canvas;
+    this.cameraCanvas = document.createElement('canvas');
+    this.cameraCtx = this.cameraCanvas.getContext('2d', { alpha: false })!;
+    this.cameraTexture = frameTexture(this.cameraCanvas);
+    this.demoTexture = frameTexture(this.demo.canvas);
   }
 
   get texture(): THREE.Texture {
-    return this.mode === 'camera' ? this.videoTexture : this.demoTexture;
+    return this.mode === 'demo' ? this.demoTexture : this.cameraTexture;
   }
 
-  private ensureLandmarker(confidence: number) {
-    this.landmarkerPending ??= createHandLandmarker(confidence).then((l) => (this.landmarker = l));
-    return this.landmarkerPending;
+  private ensureDetector(confidence: number) {
+    this.detectorPending ??= DetectorClient.create(confidence).then((d) => (this.detector = d));
+    return this.detectorPending;
   }
 
-  /** @param onModelLoad called when the hand-tracking model starts downloading (first start only) */
+  /**
+   * @param onModelLoad called when the hand-tracking model starts downloading (first start only)
+   * @returns the settings of the camera that was opened
+   */
   async startCamera(deviceId: string | undefined, confidence: number, onModelLoad?: () => void) {
-    this.stopStream();
+    this.stop();
     this.stream = await navigator.mediaDevices.getUserMedia({
       video: {
-        deviceId: deviceId ? { exact: deviceId } : undefined,
+        // on a phone, the wrist is shown to the rear camera
+        ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } }),
         width: { ideal: 1280 },
         height: { ideal: 720 },
         frameRate: { ideal: 30 },
@@ -69,18 +75,43 @@ export class FrameSource {
       audio: false,
     });
     this.video.srcObject = this.stream;
+    await this.playVideo('camera', confidence, onModelLoad);
+    return this.stream.getVideoTracks()[0]?.getSettings() ?? {};
+  }
+
+  /** Track a recorded video instead of the camera, over and over. */
+  async startClip(file: Blob, confidence: number, onModelLoad?: () => void) {
+    this.stop();
+    this.clipUrl = URL.createObjectURL(file);
+    this.video.src = this.clipUrl;
+    this.video.loop = true;
+    await this.playVideo('clip', confidence, onModelLoad);
+  }
+
+  private async playVideo(mode: SourceMode, confidence: number, onModelLoad?: () => void) {
     await this.video.play();
-    if (!this.landmarker) onModelLoad?.();
-    await this.ensureLandmarker(confidence);
-    this.mode = 'camera';
-    this.width = this.video.videoWidth;
-    this.height = this.video.videoHeight;
-    this.lastResult = null;
-    return this.stream.getVideoTracks()[0]?.getSettings().deviceId;
+    if (!this.detector) onModelLoad?.();
+    await this.ensureDetector(confidence);
+    this.mode = mode;
+    this.lastVideoTime = -1;
+    this.grabFrame();
+  }
+
+  /** The plain camera picture, without the watch, for replaying later. Null when there is no camera. */
+  async record(durationMs: number): Promise<Blob | null> {
+    if (!this.stream) return null;
+    const recorder = new MediaRecorder(this.stream, { videoBitsPerSecond: 8_000_000 });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = ({ data }) => chunks.push(data);
+    const stopped = new Promise((resolve) => (recorder.onstop = resolve)); // also when the camera goes away
+    recorder.start();
+    setTimeout(() => recorder.state !== 'inactive' && recorder.stop(), durationMs);
+    await stopped;
+    return new Blob(chunks, { type: recorder.mimeType });
   }
 
   startDemo() {
-    this.stopStream();
+    this.stop();
     this.mode = 'demo';
     this.width = this.demo.W;
     this.height = this.demo.H;
@@ -94,27 +125,87 @@ export class FrameSource {
   }
 
   async setConfidence(c: number) {
-    await this.landmarker?.setOptions(confidenceOptions(c));
+    await this.detector?.setConfidence(c);
   }
 
-  /** Run detection for this frame (or step the demo hand). Returns the latest result. */
-  detect(now: number): HandResult | null {
+  /** Copy the current video frame; its size changes when a phone is rotated. */
+  private grabFrame() {
+    const { videoWidth: w, videoHeight: h } = this.video;
+    if (w !== this.cameraCanvas.width || h !== this.cameraCanvas.height) {
+      this.cameraCanvas.width = w;
+      this.cameraCanvas.height = h;
+      // a texture cannot change size once uploaded
+      this.cameraTexture.dispose();
+      this.cameraTexture = frameTexture(this.cameraCanvas);
+    }
+    this.width = w;
+    this.height = h;
+    this.cameraCtx.drawImage(this.video, 0, 0);
+    this.cameraTexture.needsUpdate = true;
+  }
+
+  /**
+   * Move on to the next frame (or step the demo hand); null when there is no new one yet. Hands are
+   * looked for in the background, so what is returned may have been found in an earlier frame.
+   * @param searching no wrist is followed yet
+   */
+  next(now: number, searching: boolean): Detection | null {
     if (this.mode === 'demo') {
       const r = this.demo.step(now);
       this.demoTexture.needsUpdate = true;
-      return r;
+      this.pixels.sample(this.demo.canvas, this.width, this.height);
+      return { result: r, submitted: true, delayed: false };
     }
-    if (this.mode === 'camera' && this.landmarker && this.video.readyState >= 2 && this.video.currentTime !== this.lastVideoTime) {
-      this.lastVideoTime = this.video.currentTime;
-      this.lastResult = this.landmarker.detectForVideo(this.video, now);
-    }
-    return this.lastResult;
+    const { video } = this;
+    if (!this.mode || !this.detector || video.readyState < 2 || video.currentTime === this.lastVideoTime) return null;
+    this.lastVideoTime = video.currentTime;
+    this.grabFrame();
+    this.pixels.sample(this.cameraCanvas, this.width, this.height);
+    const earlier = this.detector.take();
+    const submitted = this.detector.submit(this.cameraCanvas, this.pixels.meanColor(), now, searching);
+    return { result: earlier ?? this.detector.take(), submitted, delayed: earlier !== null };
   }
 
-  private stopStream() {
+  /** Calls back whenever there may be a new frame to show. @returns a function that stops it */
+  onFrame(callback: () => void) {
+    const { video } = this;
+    let handle = 0;
+    // the demo hand is drawn for every screen refresh, and so are browsers without video callbacks
+    if (this.mode === 'demo' || !('requestVideoFrameCallback' in video)) {
+      const tick = () => {
+        handle = requestAnimationFrame(tick);
+        callback();
+      };
+      tick();
+      return () => cancelAnimationFrame(handle);
+    }
+    const tick = () => {
+      handle = video.requestVideoFrameCallback(tick);
+      callback();
+    };
+    tick();
+    return () => video.cancelVideoFrameCallback(handle);
+  }
+
+  private stop() {
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
+    this.video.srcObject = null;
+    if (this.clipUrl) {
+      this.video.removeAttribute('src');
+      URL.revokeObjectURL(this.clipUrl);
+      this.clipUrl = null;
+    }
   }
+}
+
+function frameTexture(canvas: HTMLCanvasElement) {
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  // mipmaps would be rebuilt for every frame
+  texture.generateMipmaps = false;
+  texture.minFilter = THREE.LinearFilter;
+  return texture;
 }
 
 let instance: FrameSource | null = null;

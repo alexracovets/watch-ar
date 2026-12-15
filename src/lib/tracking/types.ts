@@ -19,5 +19,4 @@ export interface TrackedHand {
   wlm: Point3[];
   /** true when this is the user's real right hand */
   realRight: boolean;
-  score: number;
 }

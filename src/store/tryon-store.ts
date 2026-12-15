@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import {
   defaultsOf,
   TRACKING_CONTROLS,
+  WRIST_CONTROLS,
   WATCH_FIT_CONTROLS,
   WATCH_LOOK_CONTROLS,
   type TrackingRangeKey,
@@ -12,6 +13,8 @@ import {
 } from '@/config/controls';
 import { getFrameSource, type CameraInfo, type SourceMode } from '@/lib/media/frame-source';
 import type { HandPreference } from '@/lib/tracking/types';
+import { AVERAGE_WRIST_CM, halfWidthOf } from '@/lib/tracking/wrist-gauge';
+import type { WristTrackerOptions } from '@/lib/tracking/wrist-tracker';
 import { WATCHES } from '@/lib/watches/catalog';
 
 export type PanelTab = 'watch' | 'tracking';
@@ -26,9 +29,20 @@ export type WatchSettings = Record<WatchFitKey | WatchLookKey, number> & {
 
 export type TrackingSettings = Record<TrackingRangeKey, number> & {
   autoFit: boolean;
+  /** wristCm is the user's real wrist, not just the starting guess */
+  knownWrist: boolean;
   swapSide: boolean;
   hand: HandPreference;
 };
+
+/** The wrist size the user entered, or null when it is to be measured. */
+export const typedWristCm = (t: TrackingSettings) => (t.knownWrist || !t.autoFit ? t.wristCm : null);
+
+export const trackerOptions = (t: TrackingSettings): WristTrackerOptions => ({
+  ...t,
+  halfWidth: halfWidthOf((typedWristCm(t) ?? AVERAGE_WRIST_CM) / 100, t.thickness),
+  thick: t.thickness,
+});
 
 export interface ViewSettings {
   mirror: boolean;
@@ -42,12 +56,17 @@ interface TryOnState {
   tab: PanelTab;
 
   mode: SourceMode | null;
+  /** counts the times a source was opened: a new one may show another person */
+  session: number;
+  recording: boolean;
   frame: { width: number; height: number };
   status: { text: string; visible: boolean };
   cameras: CameraInfo[];
   cameraId: string | null;
   fps: number;
   trackedHand: 'left' | 'right' | null;
+  /** estimated wrist circumference, null until it has settled */
+  wristCm: number | null;
   /** renders the current frame to a PNG data URL; registered by the scene */
   capture: (() => string) | null;
 
@@ -61,10 +80,25 @@ interface TryOnState {
   hideStatus: () => void;
   startCamera: (deviceId?: string) => Promise<void>;
   startDemo: (opts?: { silent?: boolean }) => void;
+  /** replay a recorded video instead of the camera */
+  startClip: (file: File) => Promise<void>;
+  /** save ten seconds of the plain camera picture as a test clip */
+  recordClip: () => Promise<void>;
   toggleMode: () => void;
-  setFrameStats: (stats: { fps?: number; trackedHand?: 'left' | 'right' | null }) => void;
+  setFrameStats: (stats: Partial<Pick<TryOnState, 'fps' | 'trackedHand' | 'wristCm'>>) => void;
+  /** does nothing when the size is unchanged, so it can be called for every frame */
+  setFrameSize: (width: number, height: number) => void;
   registerCapture: (fn: (() => string) | null) => void;
   snapshot: () => void;
+}
+
+const CLIP_MS = 10_000;
+
+function download(url: string, extension: string) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `watchar-${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
+  a.click();
 }
 
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -80,7 +114,9 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
   },
   tracking: {
     ...defaultsOf(TRACKING_CONTROLS),
+    ...defaultsOf(WRIST_CONTROLS),
     autoFit: true,
+    knownWrist: false,
     swapSide: false,
     hand: 'any',
   },
@@ -88,12 +124,15 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
   tab: 'watch',
 
   mode: null,
+  session: 0,
+  recording: false,
   frame: { width: 1280, height: 720 },
   status: { text: 'Choose camera or demo mode', visible: true },
   cameras: [],
   cameraId: null,
   fps: 0,
   trackedHand: null,
+  wristCm: null,
   capture: null,
 
   setWatch: (patch) => set((s) => ({ watch: { ...s.watch, ...patch } })),
@@ -126,10 +165,17 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
     const source = getFrameSource();
     try {
       showStatus('Requesting camera…');
-      const activeId = await source.startCamera(deviceId, tracking.confidence, () =>
+      const { deviceId: activeId, facingMode } = await source.startCamera(deviceId, tracking.confidence, () =>
         showStatus('Loading hand-tracking model…'),
       );
-      set({ mode: 'camera', frame: { width: source.width, height: source.height }, cameraId: activeId ?? null });
+      set((s) => ({
+        mode: 'camera',
+        session: s.session + 1,
+        frame: { width: source.width, height: source.height },
+        cameraId: activeId ?? null,
+        // a selfie view is a mirror, the rear camera is a window
+        view: { ...s.view, mirror: facingMode !== 'environment' },
+      }));
       showStatus('Show your wrist — back of the hand toward the camera', 4000);
       set({ cameras: await source.listCameras() });
     } catch (err) {
@@ -145,8 +191,41 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
   startDemo: ({ silent } = {}) => {
     const source = getFrameSource();
     source.startDemo();
-    set({ mode: 'demo', frame: { width: source.width, height: source.height } });
+    set((s) => ({ mode: 'demo', session: s.session + 1, frame: { width: source.width, height: source.height } }));
     if (!silent) get().showStatus('Demo mode: synthetic hand (no camera needed)', 3000);
+  },
+
+  startClip: async (file) => {
+    const { showStatus, tracking } = get();
+    const source = getFrameSource();
+    try {
+      await source.startClip(file, tracking.confidence, () => showStatus('Loading hand-tracking model…'));
+      set((s) => ({ mode: 'clip', session: s.session + 1, frame: { width: source.width, height: source.height } }));
+      showStatus(`Playing ${file.name}`, 3000);
+    } catch (err) {
+      console.warn(err);
+      showStatus(`Could not play ${file.name}`, 4000);
+    }
+  },
+
+  recordClip: async () => {
+    const { showStatus } = get();
+    if (get().recording) return;
+    set({ recording: true });
+    showStatus('Recording 10 seconds…');
+    const clip = await getFrameSource().record(CLIP_MS).catch((err: unknown) => {
+      console.warn(err);
+      return null;
+    });
+    set({ recording: false });
+    if (!clip?.size) {
+      showStatus('Recording is not possible here', 3000);
+      return;
+    }
+    const url = URL.createObjectURL(clip);
+    download(url, clip.type.includes('mp4') ? 'mp4' : 'webm');
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    showStatus('Clip saved to Downloads', 2000);
   },
 
   toggleMode: () => {
@@ -157,15 +236,17 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
 
   setFrameStats: (stats) => set(stats),
 
+  setFrameSize: (width, height) => {
+    const { frame } = get();
+    if (frame.width !== width || frame.height !== height) set({ frame: { width, height } });
+  },
+
   registerCapture: (capture) => set({ capture }),
 
   snapshot: () => {
     const { capture, showStatus } = get();
     if (!capture) return;
-    const a = document.createElement('a');
-    a.href = capture();
-    a.download = `watchar-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
-    a.click();
+    download(capture(), 'png');
     showStatus('Snapshot saved to Downloads', 2000);
   },
 }));

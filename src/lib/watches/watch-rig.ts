@@ -9,7 +9,12 @@ type LitMaterial = THREE.Material & {
 };
 
 export interface WatchPlacement {
+  /** wrist thickness ratio (ellipse minor / major) */
   thick: number;
+  /** real half-width of the wrist: what one rig unit is in millimetres */
+  halfWidthMm: number;
+  /** arm radius under the watch, in rig units (the arm widens toward the elbow) */
+  girth: number;
   snug: number;
   size: number;
   /** turn 180° about the wrist normal (crown side follows the hand) */
@@ -17,70 +22,94 @@ export interface WatchPlacement {
 }
 
 /**
- * A watch model wrapped in the groups that fit it onto the wrist rig:
- * group (position along arm, tilt, rotation) → flip → fit (band loop → wrist ellipse)
- * → orient (model axes → rig axes) → model.
+ * A real watch does not scale with the wrist: the case keeps its size and the strap bends to fit.
+ * The vertex shader does the same. Below the case the band loop is stretched onto the wrist's
+ * ellipse; the case keeps its true proportions and sits on top; the lugs blend between the two.
  */
+const FIT_PARS = /* glsl */ `
+uniform vec3 uBand;      // band loop → wrist ellipse, per axis
+uniform float uCase;     // true size, uniform
+uniform float uInnerDor; // inner half-height of the band loop, model units
+float caseWeight(float dor) { return smoothstep(0.7, 1.0, dor / uInnerDor); }
+vec3 fitScale(vec3 p) { return mix(uBand, vec3(uCase), caseWeight(p.z)); }
+vec3 fitWatch(vec3 p) {
+  vec3 onWrist = p * uBand;
+  vec3 asMade = vec3(p.xy * uCase, uInnerDor * uBand.z + (p.z - uInnerDor) * uCase);
+  return mix(onWrist, asMade, caseWeight(p.z));
+}
+`;
+
+/** A watch model fitted onto the wrist rig. */
 export class WatchRig {
   readonly group = new THREE.Group();
-  private readonly flipGroup = new THREE.Group();
-  private readonly fitGroup = new THREE.Group();
-  private readonly orient = new THREE.Group();
   private readonly mats: LitMaterial[] = [];
   private readonly strapMats: { mat: LitMaterial; base: THREE.Color }[] = [];
+  private readonly geometries: THREE.BufferGeometry[] = [];
+  private readonly uniforms = {
+    uBand: { value: new THREE.Vector3(1, 1, 1) },
+    uCase: { value: 1 },
+    uInnerDor: { value: 1 },
+    uTint: { value: new THREE.Color(1, 1, 1) },
+  };
 
   private shine = 0.75;
   private env = 1;
-  private placement: Omit<WatchPlacement, 'flip'> = { thick: 0.68, snug: 1.04, size: 1 };
-  private sArm = 1;
 
   constructor(
     readonly def: WatchDef,
     source: THREE.Object3D,
     envMap: THREE.Texture,
   ) {
-    const model = source.clone(true);
-    this.orient.matrixAutoUpdate = false;
-    this.orient.matrix.copy(orientMatrix(def));
-    this.group.add(this.flipGroup);
-    this.flipGroup.add(this.fitGroup);
-    this.fitGroup.add(this.orient);
-    this.orient.add(model);
-
-    // own material copies, so tinting one watch never affects another
-    model.traverse((o) => {
+    this.uniforms.uInnerDor.value = def.innerDor;
+    const orient = orientMatrix(def);
+    source.updateMatrixWorld(true);
+    source.traverse((o) => {
       if (!(o instanceof THREE.Mesh)) return;
-      const m = (o.material as LitMaterial).clone() as LitMaterial;
-      o.material = m;
-      o.frustumCulled = false;
-      m.envMap = envMap;
-      this.mats.push(m);
-      if (def.strapMats.includes(m.name) && m.color) this.strapMats.push({ mat: m, base: m.color.clone() });
+      // the fit works in rig axes, so the model's own transforms are baked into the vertices
+      const geometry = bakeTransform(o.geometry, orient.clone().multiply(o.matrixWorld));
+      // own material copies, so tinting one watch never affects another
+      const material = (o.material as LitMaterial).clone() as LitMaterial;
+      material.envMap = envMap;
+      this.bendToWrist(material);
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.frustumCulled = false;
+      this.group.add(mesh);
+      this.geometries.push(geometry);
+      this.mats.push(material);
+      if (def.strapMats.includes(material.name) && material.color) {
+        this.strapMats.push({ mat: material, base: material.color.clone() });
+      }
     });
-    this.applyFit();
     this.updateEnv();
   }
 
-  /** band width along the arm, in rig units (used by the contact shadow) */
-  get strapWidth() {
-    return this.def.bandArm * this.sArm;
+  private bendToWrist(material: THREE.Material) {
+    material.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, this.uniforms);
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', `#include <common>\n${FIT_PARS}`)
+        .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\nobjectNormal = normalize(objectNormal / fitScale(position));')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed = fitWatch(transformed);');
+      // light of the room's colour, on everything: lamps and reflections alike
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform vec3 uTint;')
+        .replace('#include <opaque_fragment>', 'outgoingLight *= uTint;\n#include <opaque_fragment>');
+    };
+    material.customProgramCacheKey = () => 'watch-fit';
   }
 
-  private applyFit() {
-    const { thick, snug, size } = this.placement;
-    const sLat = (snug / this.def.innerLat) * size;
-    const sDor = ((snug * thick) / this.def.innerDor) * size;
-    this.sArm = sLat;
-    this.fitGroup.scale.set(sLat, sLat, sDor);
+  /** strap width and case length along the arm, in rig units (used by the contact shadow) */
+  get footprint() {
+    const k = this.uniforms.uCase.value;
+    return { strap: this.def.bandArm * k, case: this.def.caseArm * k };
   }
 
-  place({ thick, snug, size, flip }: WatchPlacement) {
-    const p = this.placement;
-    if (thick !== p.thick || snug !== p.snug || size !== p.size) {
-      this.placement = { thick, snug, size };
-      this.applyFit();
-    }
-    this.flipGroup.rotation.z = flip ? Math.PI : 0;
+  place({ thick, halfWidthMm, girth, snug, size, flip }: WatchPlacement) {
+    const { innerLat, innerDor, mmPerUnit } = this.def;
+    const real = (mmPerUnit / halfWidthMm) * size;
+    this.uniforms.uCase.value = real;
+    this.uniforms.uBand.value.set((snug * girth) / innerLat, real, (snug * girth * thick) / innerDor);
+    this.group.rotation.z = flip ? Math.PI : 0;
   }
 
   setStrapColor(color: string) {
@@ -91,6 +120,11 @@ export class WatchRig {
   setShine(v: number) {
     this.shine = v;
     this.updateEnv();
+  }
+
+  /** @param tint colour of the scene's light, strongest channel = 1; taken over in part, as a camera's white balance would */
+  setTint([r, g, b]: [number, number, number]) {
+    this.uniforms.uTint.value.setRGB(0.6 + 0.4 * r, 0.6 + 0.4 * g, 0.6 + 0.4 * b);
   }
 
   /** reflection strength from the scene lighting estimate */
@@ -108,5 +142,22 @@ export class WatchRig {
 
   dispose() {
     for (const m of this.mats) m.dispose();
+    for (const g of this.geometries) g.dispose();
   }
+}
+
+/** Copy of a geometry with `matrix` applied; quantised attributes become floats first. */
+function bakeTransform(source: THREE.BufferGeometry, matrix: THREE.Matrix4) {
+  const g = source.clone();
+  for (const name of ['position', 'normal', 'tangent']) {
+    const a = g.getAttribute(name);
+    if (!a) continue;
+    const out = new THREE.Float32BufferAttribute(a.count * a.itemSize, a.itemSize);
+    for (let i = 0; i < a.count; i++) {
+      for (let c = 0; c < a.itemSize; c++) out.setComponent(i, c, a.getComponent(i, c));
+    }
+    g.setAttribute(name, out);
+  }
+  g.applyMatrix4(matrix);
+  return g;
 }

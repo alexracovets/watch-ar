@@ -8,12 +8,15 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 /** Studio-like reflections, generated locally (no HDR download). */
 export function useRoomEnvMap() {
   const gl = useThree((s) => s.gl);
-  const texture = useMemo(() => {
+  const target = useMemo(() => {
     const pmrem = new THREE.PMREMGenerator(gl);
-    const t = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const room = new RoomEnvironment();
+    const t = pmrem.fromScene(room, 0.04);
+    room.dispose();
     pmrem.dispose();
     return t;
   }, [gl]);
-  useEffect(() => () => texture.dispose(), [texture]);
-  return texture;
+  // the memory belongs to the render target; disposing only its texture would leak it
+  useEffect(() => () => target.dispose(), [target]);
+  return target.texture;
 }

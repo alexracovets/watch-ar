@@ -1,109 +1,104 @@
 'use client';
 
-import { useEffect, useMemo, useRef, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
 import { getFrameSource } from '@/lib/media/frame-source';
-import { dot, sub } from '@/lib/math/vec3';
-import { drawDebugOverlay } from '@/lib/vision/debug-overlay';
-import { LandmarkSmoother } from '@/lib/tracking/landmark-smoother';
-import { pickHand } from '@/lib/tracking/pick-hand';
-import { solveWristPose } from '@/lib/tracking/wrist-pose';
-import { useTryOnStore } from '@/store/tryon-store';
+import { drawDebugOverlay } from '@/lib/tracking/debug-overlay';
+import { HAND_LENGTH } from '@/lib/tracking/palm-fit';
+import { halfWidthOf, likelyWristCm } from '@/lib/tracking/wrist-gauge';
+import { wristAxes } from '@/lib/tracking/wrist-pose';
+import { trackerOptions, typedWristCm, useTryOnStore } from '@/store/tryon-store';
+import { focalLength } from './FrameCamera';
 import type { TrackingFrame } from './tracking-frame';
-
-/** how long the rig stays visible after the hand was last seen */
-const LOST_AFTER_MS = 250;
 
 interface TrackingDriverProps {
   tracking: TrackingFrame;
+  /** mounted only while the debug view is on */
   debugCanvasRef: RefObject<HTMLCanvasElement | null>;
 }
 
 /**
- * The per-frame pipeline: detect → smooth → wrist pose → arm fit → rig transform, plus the
- * lighting estimate, debug overlay and HUD stats. Runs before the scene parts (priority -1).
+ * The per-frame pipeline: new video frame → wrist tracker → rig transform, plus the lighting
+ * estimate, debug overlay and HUD stats. Runs before the scene parts (priority -1).
  */
 export function TrackingDriver({ tracking, debugCanvasRef }: TrackingDriverProps) {
-  const smoother = useMemo(() => new LandmarkSmoother(), []);
-  const loop = useRef({ frame: 0, lastSeen: 0, fpsT: 0, fpsN: 0, key: '', debugDrawn: false });
+  const loop = useRef({ frame: 0, fpsT: 0, fpsN: 0 });
 
-  // stale tracking state is meaningless once the source or the mirroring changes
-  const mode = useTryOnStore((s) => s.mode);
-  const mirror = useTryOnStore((s) => s.view.mirror);
+  // another source may show another person
+  const session = useTryOnStore((s) => s.session);
   useEffect(() => {
-    smoother.reset();
-    tracking.fitter.reset();
-  }, [mode, mirror, smoother, tracking]);
+    tracking.tracker.reset();
+    tracking.stats.reset();
+  }, [session, tracking]);
 
   useFrame(() => {
     const store = useTryOnStore.getState();
     if (!store.mode) return;
     const { watch, tracking: cfg, view } = store;
+    const { tracker, light, stats } = tracking;
     const source = getFrameSource();
     const now = performance.now();
     const L = loop.current;
-    const frame = ++L.frame;
-    const W = source.width;
-    const H = source.height;
 
-    // 1) detect + lighting
-    const result = source.detect(now);
-    if (watch.autoLight && frame % 6 === 0) tracking.light.sample(source.image);
-    tracking.lightK = watch.autoLight ? tracking.light.intensity : 1;
+    // 1) track
+    const next = source.next(now, tracker.state === null);
+    const { width, height, pixels } = source;
+    if (next) {
+      L.fpsN++;
+      store.setFrameSize(width, height);
+      tracker.update({ pixels, width, height, time: now }, next, trackerOptions(cfg));
+      stats.add(tracker);
+      if (watch.autoLight && ++L.frame % 4 === 0) {
+        const { state, size } = tracker;
+        light.update(
+          pixels,
+          state && {
+            ...state,
+            halfWidth: size.a * state.pxPerMeter,
+            reach: HAND_LENGTH * state.pxPerMeter,
+          },
+        );
+      }
+    }
+    tracking.lightK = watch.autoLight ? light.intensity : 1;
 
     // 2) pose → rig
-    const debugCtx = debugCanvasRef.current?.getContext('2d') ?? null;
-    const hand = pickHand(result, cfg.hand);
-    if (hand) {
-      smoother.configure(cfg.smoothing, cfg.responsiveness);
-      const f = smoother.apply(hand.lm, hand.wlm, now);
-      const pose = solveWristPose({ ...f, realRight: hand.realRight }, W, H, view.mirror, cfg.swapSide);
-
-      const thick = cfg.thickness;
-      const halfW0 = (cfg.wristWidthCm / 200) * pose.pxPerMeter; // wrist half-width in px
-      const fitter = tracking.fitter;
-      if (cfg.autoFit && frame % 2 === 0) {
-        fitter.measure({ source: source.image, pose, halfW: halfW0, thick, mirror: view.mirror, frameW: W, frameH: H, along: watch.position });
-      }
-      const halfW = halfW0 * (cfg.autoFit ? fitter.scale : 1);
-      let o = pose.pos(0, halfW * thick * 2);
-      if (cfg.autoFit && fitter.ok) {
-        // centre on the measured arm silhouette instead of the landmark line
-        const w0 = pose.pToDisp(pose.P(0));
-        o = [w0[0] + fitter.offX, w0[1] + fitter.offY, o[2]];
-      }
-      const X = pose.axisLat, Y = pose.axisArm, Z = pose.axisDorsal;
-      tracking.rigMatrix.set(
-        X[0] * halfW, Y[0] * halfW, Z[0] * halfW, o[0],
-        X[1] * halfW, Y[1] * halfW, Z[1] * halfW, o[1],
-        X[2] * halfW, Y[2] * halfW, Z[2] * halfW, o[2],
-        0, 0, 0, 1,
+    const { state, size } = tracker;
+    const typedCm = typedWristCm(cfg);
+    const wristCm = typedCm ?? likelyWristCm(size);
+    if (state) {
+      const r = size.a * state.pxPerMeter; // one rig unit in pixels
+      const { axisLat, axisArm, axisDorsal } = wristAxes(state, view.mirror);
+      const x = (view.mirror ? -1 : 1) * (state.x - width / 2);
+      const y = height / 2 - state.y;
+      // the pose is as seen along the line of sight, which is oblique away from the picture's centre
+      const sight = new THREE.Quaternion().setFromUnitVectors(
+        new THREE.Vector3(0, 0, 1),
+        new THREE.Vector3(-x, -y, focalLength(width, height)).normalize(),
       );
-      tracking.thick = thick;
-      tracking.along2local = pose.handLenPx / halfW;
-      const thumb = sub(pose.pToDisp(pose.P(5)), pose.pToDisp(pose.P(17)));
-      tracking.flipCrown = dot(thumb, X) >= 0;
-      L.lastSeen = now;
-
-      if (view.debug && debugCtx) {
-        drawDebugOverlay(debugCtx, { lm: f.lm, pose, scanlines: fitter.lines, width: W, height: H, mirror: view.mirror });
-        L.debugDrawn = true;
-      }
+      const [lat, arm, dorsal] = [axisLat, axisArm, axisDorsal].map((axis) =>
+        new THREE.Vector3(...axis).applyQuaternion(sight).multiplyScalar(r),
+      );
+      tracking.rigMatrix.makeBasis(lat, arm, dorsal).setPosition(x, y, 0);
+      tracking.thick = size.b / size.a;
+      tracking.halfWidthMm = halfWidthOf(wristCm * 10, tracking.thick);
+      tracking.along2local = HAND_LENGTH / size.a;
+      tracking.flipCrown = tracker.side === 'right';
     }
 
-    tracking.visible = now - L.lastSeen < LOST_AFTER_MS;
-    if (!tracking.visible) smoother.reset();
-    if (L.debugDrawn && (!view.debug || !tracking.visible)) {
-      debugCtx?.clearRect(0, 0, W, H);
-      L.debugDrawn = false;
-    }
+    // 3) debug overlay
+    const ctx = debugCanvasRef.current?.getContext('2d');
+    if (ctx) drawDebugOverlay(ctx, tracker, { width, height, mirror: view.mirror, caption: stats.summary });
 
-    // 3) HUD stats: only push to React when something changed
-    const trackedHand = !tracking.visible ? null : hand ? (hand.realRight ? 'right' : 'left') : store.trackedHand;
-    if (trackedHand !== store.trackedHand) store.setFrameStats({ trackedHand });
-    L.fpsN++;
+    // 4) HUD stats: only push to React when something changed
+    if (tracker.side !== store.trackedHand) store.setFrameStats({ trackedHand: tracker.side });
     if (now - L.fpsT > 500) {
-      store.setFrameStats({ fps: Math.round((L.fpsN * 1000) / (now - L.fpsT)) });
+      const settled = typedCm !== null || tracker.gauge.confidence === 1;
+      store.setFrameStats({
+        fps: Math.round((L.fpsN * 1000) / (now - L.fpsT)),
+        wristCm: settled ? Math.round(wristCm * 10) / 10 : null,
+      });
       L.fpsT = now;
       L.fpsN = 0;
     }

@@ -1,14 +1,14 @@
-import { assetUrl } from '@/lib/asset-url';
-
 /**
  * MediaPipe Hand Landmarker, fully local; GPU delegate with a CPU fallback.
  * The library is imported on demand: it is large and only needed once the camera starts.
+ * @param assets URL of the public folder
  */
-export async function createHandLandmarker(minConfidence = 0.5) {
+export async function createHandLandmarker(minConfidence: number, assets: string) {
   const { FilesetResolver, HandLandmarker } = await import('@mediapipe/tasks-vision');
-  const fileset = await FilesetResolver.forVisionTasks(assetUrl('/mediapipe/wasm'));
+  // the classic (non-module) runtime, also in the worker: Next bundles workers as classic scripts
+  const fileset = await FilesetResolver.forVisionTasks(`${assets}mediapipe/wasm`);
   const options = (delegate: 'GPU' | 'CPU') => ({
-    baseOptions: { modelAssetPath: assetUrl('/models/hand_landmarker.task'), delegate },
+    baseOptions: { modelAssetPath: `${assets}models/hand_landmarker.task`, delegate },
     runningMode: 'VIDEO' as const,
     numHands: 2,
     ...confidenceOptions(minConfidence),

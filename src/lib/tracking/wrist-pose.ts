@@ -1,102 +1,83 @@
-import { add, cross, dot, len, mean4, mul, norm, sub, type Vec3 } from '@/lib/math/vec3';
-import type { Point3 } from './types';
-
-export interface WristPose {
-  /** display-space point `along` hand lengths from the wrist toward the elbow */
-  pos: (along: number, wristThicknessPx?: number) => Vec3;
-  /** unit vectors in display space */
-  axisArm: Vec3;
-  axisDorsal: Vec3;
-  axisLat: Vec3;
-  pxPerMeter: number;
-  handLenPx: number;
-  /** raw image-space landmark i in pixels */
-  P: (i: number) => Vec3;
-  /** raw pixels → display space */
-  pToDisp: (p: Vec3) => Vec3;
-  /** raw-pixel point on the forearm centre line */
-  forearmPx: (along: number) => Vec3;
-}
-
-interface SolveInput {
-  lm: Point3[];
-  wlm: Point3[];
-  realRight: boolean;
-}
-
-const DEG = Math.PI / 180;
+import { add, cross, dot, mean4, mul, norm, sub, type Vec3 } from '@/lib/math/vec3';
+import { fitPalm, PALM, palmNormal, toVec3 } from './palm-fit';
+import type { Point3, TrackedHand } from './types';
 
 /**
- * Solve the wrist pose.
- * Raw space: x right, y down, z away from camera (MediaPipe convention), in pixels.
- * Display (three.js) space: origin at image centre, x right, y up, z toward the viewer.
+ * The wrist in raw frame space: x right, y down, in pixels of the un-mirrored frame.
+ * Angles are in radians.
  */
-export function solveWristPose(
-  { lm, wlm, realRight }: SolveInput,
-  W: number,
-  H: number,
-  mirror: boolean,
-  flipSide: boolean,
-): WristPose {
-  const P = (i: number): Vec3 => [lm[i].x * W, lm[i].y * H, lm[i].z * W];
-  const Q = (i: number): Vec3 => [wlm[i].x, wlm[i].y, wlm[i].z];
+export interface WristState {
+  /** centre line of the arm at the wrist */
+  x: number;
+  y: number;
+  /** direction of the forearm toward the fingers, in the image plane */
+  angle: number;
+  /** frame pixels per metre at the wrist */
+  pxPerMeter: number;
+  /** rotation about the forearm: 0 = back of the wrist faces the camera */
+  turn: number;
+  /** depth component of the forearm direction (+ away from the camera) */
+  pitch: number;
+}
 
-  // Scale: image-space (pixel) bone lengths against metric world lengths.
-  const pairs = [[0, 5], [0, 17], [5, 17], [0, 9], [0, 13], [5, 9], [9, 13], [13, 17]];
-  let pxSum = 0;
-  let mSum = 0;
-  for (const [a, b] of pairs) {
-    pxSum += len(sub(P(a), P(b)));
-    mSum += len(sub(Q(a), Q(b)));
-  }
-  const pxPerMeter = pxSum / Math.max(mSum, 1e-6);
+/** What the landmarks of one frame say about the wrist. */
+export interface HandMeasurement extends WristState {
+  /** 0..1: how much of the palm is inside the frame; outside it the landmarks are guesses */
+  trust: number;
+}
 
-  // Orientation from metric world landmarks (better depth than image z).
-  const mcp = mean4(Q(5), Q(9), Q(13), Q(17));
-  // The forearm is held roughly parallel to the screen during a try-on, so take its direction
-  // from the image and keep only a little of MediaPipe's noisy depth.
-  const mcpImg = mean4(P(5), P(9), P(13), P(17));
-  const d2 = sub(mcpImg, P(0));
-  const l2 = Math.hypot(d2[0], d2[1]) || 1;
-  const hand3 = norm(sub(mcp, Q(0)));
-  const toFingers = norm([d2[0] / l2, d2[1] / l2, 0.25 * hand3[2]]);
+/**
+ * The plane through the wrist, index and little-finger knuckles is not parallel to the wrist: a
+ * hand held square to the camera measures 12–15° turned toward the little finger, on both hands
+ * and both sides.
+ */
+export const PALM_TURN_BIAS = (12 * Math.PI) / 180;
 
-  // For a real right hand in raw image coords this cross product points out of the palm.
-  let palmN = norm(cross(sub(Q(5), Q(0)), sub(Q(17), Q(0))));
-  if (!realRight) palmN = mul(palmN, -1);
-  if (flipSide) palmN = mul(palmN, -1);
-  let dorsal = mul(palmN, -1);
-  dorsal = norm(sub(dorsal, mul(toFingers, dot(dorsal, toFingers))));
+export function measureHand({ lm, wlm, realRight }: TrackedHand, W: number, H: number, flipSide: boolean): HandMeasurement {
+  const P = (i: number): Vec3 => [lm[i].x * W, lm[i].y * H, 0];
+  const Q = (i: number) => toVec3(wlm[i]);
 
-  // MediaPipe reads a straight-on wrist as turned by 10–15°, which pushes the watch face
-  // off-centre. Compress small turn angles toward 0; real turns pass through unchanged.
-  {
-    const z0 = norm(sub([0, 0, -1], mul(toFingers, dot([0, 0, -1], toFingers))));
-    const x0 = cross(toFingers, z0);
-    const phi = Math.atan2(dot(dorsal, x0), dot(dorsal, z0));
-    const phi2 = phi * Math.min(1, Math.abs(phi) / (35 * DEG));
-    dorsal = add(mul(z0, Math.cos(phi2)), mul(x0, Math.sin(phi2)));
-  }
+  const toKnuckles = sub(mean4(P(5), P(9), P(13), P(17)), P(0));
+  const palm = sub(mean4(Q(5), Q(9), Q(13), Q(17)), Q(0));
 
-  // Raw → display: diag(m, -1, -1), m = -1 when mirrored.
-  const m = mirror ? -1 : 1;
-  const toDisp = (v: Vec3): Vec3 => [v[0] * m, -v[1], -v[2]];
-  const pToDisp = (p: Vec3): Vec3 => [mirror ? W / 2 - p[0] : p[0] - W / 2, H / 2 - p[1], -p[2]];
+  const dorsal = mul(palmNormal(wlm), realRight ? -1 : 1);
+  const angle = Math.atan2(toKnuckles[1], toKnuckles[0]);
+  // MediaPipe's depth is noisy and a try-on arm is roughly parallel to the screen: keep a little.
+  const pitch = 0.25 * norm(palm)[2];
+  const { side } = turnBasis(angle, pitch);
+  const bias = realRight ? PALM_TURN_BIAS : -PALM_TURN_BIAS;
+  const { pxPerMeter, width } = fitPalm(lm, W, H);
+  // Which way the palm is turned only the 3D landmarks can tell; how far, its visible width says
+  // better, above all near the side view, where their depth is at its worst.
+  const turn = Math.atan2(dot(dorsal, side), realRight ? -width : width);
 
-  const axisArm = toDisp(toFingers);
-  const axisDorsal = toDisp(dorsal);
-  const axisLat = cross(axisArm, axisDorsal);
+  return {
+    x: lm[0].x * W,
+    y: lm[0].y * H,
+    angle,
+    pxPerMeter,
+    turn: turn - bias + (flipSide ? Math.PI : 0),
+    pitch,
+    trust: PALM.filter((i) => inFrame(lm[i])).length / PALM.length,
+  };
+}
 
-  const wristPx = P(0);
-  const mcpPx = mean4(P(5), P(9), P(13), P(17));
-  const handLenPx = len(sub(mcpPx, wristPx));
-  const towardElbow = norm(sub(wristPx, mcpPx));
+const inFrame = (p: Point3) => p.x > 0 && p.x < 1 && p.y > 0 && p.y < 1;
 
-  const forearmPx = (along: number) => add(wristPx, mul(towardElbow, along * handLenPx));
-  // Landmark 0 sits near the palm surface: a small nudge along the dorsal axis keeps the
-  // visible surface aligned with the skin edge.
-  const pos = (along: number, wristThicknessPx = 0) =>
-    add(pToDisp(forearmPx(along)), mul(axisDorsal, -0.12 * wristThicknessPx));
+/** Forearm axis and the two directions `turn` is measured between, in raw space (z away from the camera). */
+function turnBasis(angle: number, pitch: number) {
+  const arm = norm([Math.cos(angle), Math.sin(angle), pitch]);
+  const toCamera: Vec3 = [0, 0, -1];
+  const front = norm(sub(toCamera, mul(arm, dot(toCamera, arm))));
+  return { arm, front, side: cross(arm, front) };
+}
 
-  return { pos, axisArm, axisDorsal, axisLat, pxPerMeter, handLenPx, P, pToDisp, forearmPx };
+/** Wrist axes in display (three.js) space: x right, y up, z toward the viewer. */
+export function wristAxes({ angle, turn, pitch }: WristState, mirror: boolean) {
+  const { arm, front, side } = turnBasis(angle, pitch);
+  const dorsal = add(mul(front, Math.cos(turn)), mul(side, Math.sin(turn)));
+  const toDisplay = (v: Vec3): Vec3 => [mirror ? -v[0] : v[0], -v[1], -v[2]];
+  const axisArm = toDisplay(arm);
+  const axisDorsal = toDisplay(dorsal);
+  return { axisArm, axisDorsal, axisLat: cross(axisArm, axisDorsal) };
 }

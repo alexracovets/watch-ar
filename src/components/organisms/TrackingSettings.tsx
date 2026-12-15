@@ -4,9 +4,9 @@ import { SelectField, type SelectOption } from '@/components/molecules/SelectFie
 import { SettingsCard } from '@/components/molecules/SettingsCard';
 import { ShortcutLegend } from '@/components/molecules/ShortcutLegend';
 import { SwitchField } from '@/components/molecules/SwitchField';
-import { TRACKING_CONTROLS } from '@/config/controls';
+import { TRACKING_CONTROLS, WRIST_CONTROLS } from '@/config/controls';
 import type { HandPreference } from '@/lib/tracking/types';
-import { useTryOnStore } from '@/store/tryon-store';
+import { typedWristCm, useTryOnStore } from '@/store/tryon-store';
 import { RangeFields } from './RangeFields';
 
 const HAND_OPTIONS: SelectOption<HandPreference>[] = [
@@ -41,6 +41,15 @@ export function TrackingSettings() {
           checked={tracking.autoFit}
           onCheckedChange={(autoFit) => setTracking({ autoFit })}
         />
+        <SwitchField
+          label="I know my wrist size"
+          description="Shows the case at its true size next to your wrist"
+          checked={tracking.knownWrist}
+          onCheckedChange={(knownWrist) => setTracking({ knownWrist })}
+        />
+        {typedWristCm(tracking) !== null && (
+          <RangeFields controls={WRIST_CONTROLS} values={tracking} onChange={(k, v) => setTracking({ [k]: v })} />
+        )}
         <SwitchField
           label="Swap palm / back side"
           description="If the watch face appears on the palm"

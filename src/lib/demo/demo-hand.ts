@@ -17,6 +17,9 @@ const HAND: V3[] = [
 ];
 const FINGERS = [[0, 1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
 
+/** like a real hand, the palm is not parallel to the wrist (radians about the forearm) */
+const PALM_TWIST = 0.21;
+
 export class DemoHand {
   readonly canvas: HTMLCanvasElement;
   /** optional fixed rotation about the forearm, for testing (radians, π = back of hand) */
@@ -58,14 +61,14 @@ export class DemoHand {
     const s = 2000 + 150 * Math.sin(t * 0.25); // px per metre
 
     // turn about the forearm (y), then pitch about x, then in-plane tilt about z
-    const rot = ([x, y, z]: V3): V3 => {
-      const X = x * Math.cos(turn) + z * Math.sin(turn);
-      const Z = -x * Math.sin(turn) + z * Math.cos(turn);
+    const rot = (about: number) => ([x, y, z]: V3): V3 => {
+      const X = x * Math.cos(about) + z * Math.sin(about);
+      const Z = -x * Math.sin(about) + z * Math.cos(about);
       const Y2 = y * Math.cos(pitch) - Z * Math.sin(pitch);
       const Z2 = y * Math.sin(pitch) + Z * Math.cos(pitch);
       return [X * Math.cos(tilt) - Y2 * Math.sin(tilt), X * Math.sin(tilt) + Y2 * Math.cos(tilt), Z2];
     };
-    const world = HAND.map(rot);
+    const world = HAND.map(rot(turn - PALM_TWIST));
     const lm = world.map(([x, y, z]) => ({ x: cx + (x * s) / W, y: cy + (y * s) / H, z: (z * s) / W }));
     const wlm = world.map(([x, y, z]) => ({ x, y: y + 0.08, z }));
     this.paint(lm, turn, s);
