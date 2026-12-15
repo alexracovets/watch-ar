@@ -8,8 +8,11 @@ import { SwitchField } from '@/components/molecules/SwitchField';
 import { Separator } from '@/components/ui/separator';
 import { useTryOnStore } from '@/store/tryon-store';
 
-/** Snapshot, camera/demo switch, camera picker and view toggles under the video. */
-export function StageToolbar() {
+/**
+ * Snapshot, camera/demo switch, camera picker and view toggles.
+ * @param compact without the snapshot button, which the phone screen has already
+ */
+export function StageToolbar({ compact = false }: { compact?: boolean }) {
   const mode = useTryOnStore((s) => s.mode);
   const cameras = useTryOnStore((s) => s.cameras);
   const cameraId = useTryOnStore((s) => s.cameraId);
@@ -20,9 +23,11 @@ export function StageToolbar() {
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <HintButton hint="Save a snapshot" shortcut="S" variant="secondary" onClick={snapshot} disabled={!mode}>
-        <CameraIcon data-icon="inline-start" /> Snapshot
-      </HintButton>
+      {!compact && (
+        <HintButton hint="Save a snapshot" shortcut="S" variant="secondary" onClick={snapshot} disabled={!mode}>
+          <CameraIcon data-icon="inline-start" /> Snapshot
+        </HintButton>
+      )}
       <HintButton hint={mode === 'camera' ? 'Switch to the synthetic hand' : 'Use the webcam'} variant="outline" onClick={toggleMode}>
         {mode === 'camera' ? <HandIcon data-icon="inline-start" /> : <VideoIcon data-icon="inline-start" />}
         {mode === 'camera' ? 'Demo hand' : 'Camera'}
@@ -34,10 +39,10 @@ export function StageToolbar() {
           className="w-56"
           value={cameraId ?? undefined}
           options={cameras.map((c) => ({ value: c.id, label: c.label }))}
-          onValueChange={(id) => void startCamera(id)}
+          onValueChange={(id) => void startCamera({ id })}
         />
       )}
-      <Separator orientation="vertical" className="mx-1 h-6!" />
+      {!compact && <Separator orientation="vertical" className="mx-1 h-6!" />}
       <SwitchField label="Landmarks" checked={view.debug} onCheckedChange={(debug) => setView({ debug })} />
       <SwitchField label="Mirror" checked={view.mirror} onCheckedChange={(mirror) => setView({ mirror })} />
       {view.debug && (

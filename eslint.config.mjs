@@ -29,5 +29,5 @@ export default defineConfig([
     rules: { 'react-hooks/immutability': 'off' },
   },
   ...LAYERS.slice(0, -1).map(layerRule), // pages sit on top: nothing to restrict
-  globalIgnores(['.next/**', 'out/**', 'next-env.d.ts', 'public/**']),
+  globalIgnores(['.next/**', 'out/**', 'next-env.d.ts', 'public/**', 'tools/**']),
 ]);

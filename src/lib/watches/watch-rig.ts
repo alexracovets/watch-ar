@@ -98,6 +98,10 @@ export class WatchRig {
     material.customProgramCacheKey = () => 'watch-fit';
   }
 
+  get textures() {
+    return new Set(this.mats.flatMap((m) => Object.values(m).filter((v): v is THREE.Texture => v instanceof THREE.Texture && v !== m.envMap)));
+  }
+
   /** strap width and case length along the arm, in rig units (used by the contact shadow) */
   get footprint() {
     const k = this.uniforms.uCase.value;

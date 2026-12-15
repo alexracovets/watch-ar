@@ -11,6 +11,12 @@ export interface CameraInfo {
   label: string;
 }
 
+/** Which camera to open: one by its id, or the one that faces this way; by default the rear one. */
+export interface CameraChoice {
+  id?: string;
+  facing?: 'user' | 'environment';
+}
+
 /**
  * Owns the frame source: the webcam, a recorded clip (both with the hand detector), or the synthetic
  * demo hand.
@@ -53,21 +59,23 @@ export class FrameSource {
     return this.mode === 'demo' ? this.demoTexture : this.cameraTexture;
   }
 
-  private ensureDetector(confidence: number) {
-    this.detectorPending ??= DetectorClient.create(confidence).then((d) => (this.detector = d));
-    return this.detectorPending;
+  /** Load the hand detector; once is enough. The picture runs without it until it is there. */
+  async prepare(confidence: number) {
+    this.detectorPending ??= DetectorClient.create(confidence);
+    try {
+      this.detector = await this.detectorPending;
+    } catch (err) {
+      this.detectorPending = null; // so it can be tried again
+      throw err;
+    }
   }
 
-  /**
-   * @param onModelLoad called when the hand-tracking model starts downloading (first start only)
-   * @returns the settings of the camera that was opened
-   */
-  async startCamera(deviceId: string | undefined, confidence: number, onModelLoad?: () => void) {
+  /** @returns the settings of the camera that was opened */
+  async startCamera({ id, facing = 'environment' }: CameraChoice = {}) {
     this.stop();
     this.stream = await navigator.mediaDevices.getUserMedia({
       video: {
-        // on a phone, the wrist is shown to the rear camera
-        ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } }),
+        ...(id ? { deviceId: { exact: id } } : { facingMode: { ideal: facing } }),
         width: { ideal: 1280 },
         height: { ideal: 720 },
         frameRate: { ideal: 30 },
@@ -75,23 +83,21 @@ export class FrameSource {
       audio: false,
     });
     this.video.srcObject = this.stream;
-    await this.playVideo('camera', confidence, onModelLoad);
+    await this.playVideo('camera');
     return this.stream.getVideoTracks()[0]?.getSettings() ?? {};
   }
 
   /** Track a recorded video instead of the camera, over and over. */
-  async startClip(file: Blob, confidence: number, onModelLoad?: () => void) {
+  async startClip(file: Blob) {
     this.stop();
     this.clipUrl = URL.createObjectURL(file);
     this.video.src = this.clipUrl;
     this.video.loop = true;
-    await this.playVideo('clip', confidence, onModelLoad);
+    await this.playVideo('clip');
   }
 
-  private async playVideo(mode: SourceMode, confidence: number, onModelLoad?: () => void) {
+  private async playVideo(mode: SourceMode) {
     await this.video.play();
-    if (!this.detector) onModelLoad?.();
-    await this.ensureDetector(confidence);
     this.mode = mode;
     this.lastVideoTime = -1;
     this.grabFrame();
@@ -156,14 +162,15 @@ export class FrameSource {
       this.pixels.sample(this.demo.canvas, this.width, this.height);
       return { result: r, submitted: true, delayed: false };
     }
-    const { video } = this;
-    if (!this.mode || !this.detector || video.readyState < 2 || video.currentTime === this.lastVideoTime) return null;
+    const { video, detector } = this;
+    if (!this.mode || video.readyState < 2 || video.currentTime === this.lastVideoTime) return null;
     this.lastVideoTime = video.currentTime;
     this.grabFrame();
     this.pixels.sample(this.cameraCanvas, this.width, this.height);
-    const earlier = this.detector.take();
-    const submitted = this.detector.submit(this.cameraCanvas, this.pixels.meanColor(), now, searching);
-    return { result: earlier ?? this.detector.take(), submitted, delayed: earlier !== null };
+    if (!detector) return { result: null, submitted: false, delayed: false };
+    const earlier = detector.take();
+    const submitted = detector.submit(this.cameraCanvas, this.pixels.meanColor(), now, searching);
+    return { result: earlier ?? detector.take(), submitted, delayed: earlier !== null };
   }
 
   /** Calls back whenever there may be a new frame to show. @returns a function that stops it */

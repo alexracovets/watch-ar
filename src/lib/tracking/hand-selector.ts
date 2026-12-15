@@ -1,10 +1,9 @@
-import { clamp, mean } from '@/lib/math/scalar';
-import { dot, sub } from '@/lib/math/vec3';
-import { palmNormal, toVec3 } from './palm-fit';
-import type { HandPreference, HandResult, Point3, TrackedHand } from './types';
+import { clamp } from '@/lib/math/scalar';
+import type { HandPreference, HandResult, TrackedHand } from './types';
+import { sideConfidence } from './wrist-net';
 
 /** side evidence kept at most, in frames: how long wrong labels are outvoted */
-const VOTE_CAP = 8;
+const VOTE_CAP = 15;
 
 export interface HandSearch {
   /** where the followed wrist should be, in normalised image coords */
@@ -58,9 +57,11 @@ export class HandSelector {
     if (best < 0) return null;
 
     const { categoryName, score } = result.handedness[best][0];
-    // a label at 50% says nothing
-    const label = (categoryName === 'Right' ? 1 : -1) * (2 * score - 1);
-    const signed = label + 0.7 * clamp(fingerCurl(result.worldLandmarks[best]) / 0.03, -1, 1);
+    const right = categoryName === 'Right';
+    const pixels = result.landmarks[best].map(({ x, y, z }) => ({ x: x * aspect, y, z: z * aspect }));
+    // the label is often wrong near the frame edge, in the dark and from the side: have it checked
+    const confidence = (score + sideConfidence(pixels, result.worldLandmarks[best], right)) / 2;
+    const signed = (right ? 1 : -1) * (2 * confidence - 1);
     // a new hand starts with one frame's evidence, so a wrong first label is corrected quickly
     this.vote = same ? clamp(this.vote + signed, -VOTE_CAP, VOTE_CAP) : signed;
     return {
@@ -70,13 +71,4 @@ export class HandSelector {
       realRight: pref === 'any' ? this.vote > 0 : pref === 'right',
     };
   }
-}
-
-/**
- * How far the fingertips are from the plane of the palm, metres: + on the side a right hand closes
- * to. Fingers only bend toward the palm, so a fist shows which hand it is even when mislabelled.
- */
-function fingerCurl(wlm: Point3[]) {
-  const normal = palmNormal(wlm);
-  return mean([5, 9, 13, 17].map((knuckle) => dot(sub(toVec3(wlm[knuckle + 3]), toVec3(wlm[knuckle])), normal)));
 }

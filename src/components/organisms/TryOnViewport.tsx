@@ -3,11 +3,13 @@
 import dynamic from 'next/dynamic';
 import { useRef } from 'react';
 import { StatusBadge } from '@/components/atoms/StatusBadge';
-import { useContainSize } from '@/hooks/use-contain-size';
+import { useFitSize } from '@/hooks/use-fit-size';
+import { useIsWide } from '@/hooks/use-media-query';
 import { cn } from '@/lib/utils';
 import { useTryOnStore } from '@/store/tryon-store';
 import { StartOverlay } from './StartOverlay';
 import { TrackingHud } from './TrackingHud';
+import { WristPrompt } from './WristPrompt';
 
 // WebGL, the camera and MediaPipe only exist in the browser
 const TryOnScene = dynamic(() => import('@/scene/TryOnScene'), { ssr: false });
@@ -20,11 +22,12 @@ export function TryOnViewport() {
   const mode = useTryOnStore((s) => s.mode);
   const status = useTryOnStore((s) => s.status);
   const debug = useTryOnStore((s) => s.view.debug);
-  const size = useContainSize(container, frame.width, frame.height);
+  const wide = useIsWide();
+  const size = useFitSize(container, frame.width, frame.height, wide ? 'contain' : 'cover');
 
   return (
-    <div ref={container} className="relative grid min-h-0 flex-1 place-items-center overflow-hidden rounded-2xl bg-black">
-      <div className="relative" style={size}>
+    <div ref={container} className="relative grid min-h-0 flex-1 place-items-center overflow-hidden bg-black lg:rounded-2xl">
+      <div className="relative shrink-0" style={size}>
         <TryOnScene className="absolute! inset-0" debugCanvasRef={debugCanvas} />
         {/* drawn in video pixels and scaled by CSS like the 3D canvas */}
         {debug && (
@@ -38,13 +41,14 @@ export function TryOnViewport() {
       </div>
 
       {mode && (
-        <div className="absolute top-3 left-3">
+        <div className={cn('absolute top-[calc(env(safe-area-inset-top)+0.75rem)] left-3', !debug && 'max-lg:hidden')}>
           <TrackingHud />
         </div>
       )}
+      <WristPrompt />
       <StatusBadge
         className={cn(
-          'pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 transition-opacity duration-500',
+          'pointer-events-none absolute bottom-4 left-1/2 max-lg:bottom-44 -translate-x-1/2 transition-opacity duration-500',
           !status.visible && 'opacity-0',
         )}
       >

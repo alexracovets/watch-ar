@@ -22,7 +22,7 @@ const SHORTCUTS = [
   { keys: ['Tab'], action: 'Next panel tab' },
 ];
 
-export function TrackingSettings() {
+export function TrackingSettings({ shortcuts = true }: { shortcuts?: boolean }) {
   const tracking = useTryOnStore((s) => s.tracking);
   const setTracking = useTryOnStore((s) => s.setTracking);
   return (
@@ -57,9 +57,11 @@ export function TrackingSettings() {
           onCheckedChange={(swapSide) => setTracking({ swapSide })}
         />
       </SettingsCard>
-      <SettingsCard title="Shortcuts">
-        <ShortcutLegend items={SHORTCUTS} />
-      </SettingsCard>
+      {shortcuts && (
+        <SettingsCard title="Shortcuts">
+          <ShortcutLegend items={SHORTCUTS} />
+        </SettingsCard>
+      )}
     </>
   );
 }

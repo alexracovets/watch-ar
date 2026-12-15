@@ -106,7 +106,10 @@ it on the same clips before and after changing the tracker.
 
 Scale comes from the palm (`palm-fit`): it is rigid, so fitting a fixed template to its five
 landmarks gives pixels per metre at any viewing angle, unlike MediaPipe's own metric landmarks,
-which change size as the hand turns. Once the wrist's width is known, the visible arm edges refine
+which change size as the hand turns. `wrist-net`, a 40 KB network trained on rendered hands
+(`tools/wrist-net`), corrects what remains and reads the turn, slope and centre of the wrist.
+`TurnFilter` then joins the turn with the width of the arm's outline: an arm that suddenly gets
+narrower is turning, not moving away. Once the wrist's width is known, the visible arm edges refine
 it.
 
 `WristGauge` accumulates the measured width into a stable wrist cross-section. The strap is bent

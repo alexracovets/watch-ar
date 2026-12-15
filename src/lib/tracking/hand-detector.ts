@@ -22,7 +22,13 @@ export class HandDetector {
   private constructor(private readonly landmarker: HandLandmarker) {}
 
   static async create(confidence: number, assets: string) {
-    return new HandDetector(await createHandLandmarker(confidence, assets));
+    const landmarker = await createHandLandmarker(confidence, assets);
+    // the first detection builds the GPU programs, which takes a while: better now than on camera
+    const blank = createContext2D({ alpha: false });
+    resize(blank, 640, 360);
+    blank.fillRect(0, 0, 640, 360);
+    landmarker.detectForVideo(blank.canvas, performance.now());
+    return new HandDetector(landmarker);
   }
 
   setConfidence(confidence: number) {

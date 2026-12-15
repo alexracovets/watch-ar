@@ -1,7 +1,7 @@
 'use client';
 
 import { use, useEffect, useMemo, useRef } from 'react';
-import { useFrame } from '@react-three/fiber';
+import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { WatchDef } from '@/lib/watches/catalog';
 import { loadWatchModel } from '@/lib/watches/model-loader';
@@ -21,6 +21,13 @@ export function WatchModel({ def, tracking }: { def: WatchDef; tracking: Trackin
   const envMap = useRoomEnvMap();
   const watch = useMemo(() => new WatchRig(def, source, envMap), [def, source, envMap]);
   useEffect(() => () => watch.dispose(), [watch]);
+  // Build the programs and upload the textures now: the wrist is found later, and the picture would
+  // freeze if it happened then.
+  const { gl, scene, camera } = useThree();
+  useEffect(() => {
+    watch.textures.forEach((texture) => gl.initTexture(texture));
+    void gl.compileAsync(scene, camera);
+  }, [watch, gl, scene, camera]);
 
   const shine = useTryOnStore((s) => s.watch.shine);
   const strapColor = useTryOnStore((s) => s.watch.strapColor);

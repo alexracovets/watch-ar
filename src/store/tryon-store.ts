@@ -11,7 +11,7 @@ import {
   type WatchFitKey,
   type WatchLookKey,
 } from '@/config/controls';
-import { getFrameSource, type CameraInfo, type SourceMode } from '@/lib/media/frame-source';
+import { getFrameSource, type CameraChoice, type CameraInfo, type SourceMode } from '@/lib/media/frame-source';
 import type { HandPreference } from '@/lib/tracking/types';
 import { AVERAGE_WRIST_CM, halfWidthOf } from '@/lib/tracking/wrist-gauge';
 import type { WristTrackerOptions } from '@/lib/tracking/wrist-tracker';
@@ -59,6 +59,9 @@ interface TryOnState {
   /** counts the times a source was opened: a new one may show another person */
   session: number;
   recording: boolean;
+  /** the hand detector has loaded; the camera picture does not wait for it */
+  detectorReady: boolean;
+  facing: 'user' | 'environment' | null;
   frame: { width: number; height: number };
   status: { text: string; visible: boolean };
   cameras: CameraInfo[];
@@ -78,7 +81,11 @@ interface TryOnState {
   nextTab: () => void;
   showStatus: (text: string, hideAfterMs?: number) => void;
   hideStatus: () => void;
-  startCamera: (deviceId?: string) => Promise<void>;
+  /** load the hand detector ahead of time, so trying on starts at once */
+  prepare: () => Promise<void>;
+  startCamera: (camera?: CameraChoice) => Promise<void>;
+  /** between the front and the rear camera */
+  flipCamera: () => Promise<void>;
   startDemo: (opts?: { silent?: boolean }) => void;
   /** replay a recorded video instead of the camera */
   startClip: (file: File) => Promise<void>;
@@ -126,6 +133,8 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
   mode: null,
   session: 0,
   recording: false,
+  detectorReady: false,
+  facing: null,
   frame: { width: 1280, height: 720 },
   status: { text: 'Choose camera or demo mode', visible: true },
   cameras: [],
@@ -160,23 +169,34 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
   },
   hideStatus: () => set((s) => ({ status: { ...s.status, visible: false } })),
 
-  startCamera: async (deviceId) => {
-    const { showStatus, startDemo, tracking } = get();
+  prepare: async () => {
+    try {
+      await getFrameSource().prepare(get().tracking.confidence);
+      set({ detectorReady: true });
+    } catch (err) {
+      console.error(err);
+      get().showStatus('Hand tracking could not be loaded. Check the connection and reload.');
+    }
+  },
+
+  startCamera: async (camera) => {
+    const { showStatus, hideStatus, startDemo, prepare } = get();
+    void prepare();
     const source = getFrameSource();
     try {
       showStatus('Requesting camera…');
-      const { deviceId: activeId, facingMode } = await source.startCamera(deviceId, tracking.confidence, () =>
-        showStatus('Loading hand-tracking model…'),
-      );
+      const { deviceId: activeId, facingMode } = await source.startCamera(camera);
+      const facing = facingMode === 'environment' || facingMode === 'user' ? facingMode : null;
       set((s) => ({
         mode: 'camera',
         session: s.session + 1,
         frame: { width: source.width, height: source.height },
         cameraId: activeId ?? null,
+        facing,
         // a selfie view is a mirror, the rear camera is a window
-        view: { ...s.view, mirror: facingMode !== 'environment' },
+        view: { ...s.view, mirror: facing !== 'environment' },
       }));
-      showStatus('Show your wrist — back of the hand toward the camera', 4000);
+      hideStatus();
       set({ cameras: await source.listCameras() });
     } catch (err) {
       // A denied/dismissed permission prompt is a user choice, not a bug — keep it out of the dev error overlay.
@@ -188,6 +208,8 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
     }
   },
 
+  flipCamera: () => get().startCamera({ facing: get().facing === 'environment' ? 'user' : 'environment' }),
+
   startDemo: ({ silent } = {}) => {
     const source = getFrameSource();
     source.startDemo();
@@ -196,10 +218,11 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
   },
 
   startClip: async (file) => {
-    const { showStatus, tracking } = get();
+    const { showStatus, prepare } = get();
     const source = getFrameSource();
+    void prepare();
     try {
-      await source.startClip(file, tracking.confidence, () => showStatus('Loading hand-tracking model…'));
+      await source.startClip(file);
       set((s) => ({ mode: 'clip', session: s.session + 1, frame: { width: source.width, height: source.height } }));
       showStatus(`Playing ${file.name}`, 3000);
     } catch (err) {

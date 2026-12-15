@@ -7,6 +7,7 @@ import { carryHands } from './carry-hands';
 import { HandSelector } from './hand-selector';
 import { OneEuro } from './one-euro';
 import { HAND_LENGTH } from './palm-fit';
+import { TurnFilter } from './turn-filter';
 import type { HandPreference, HandResult, TrackedHand } from './types';
 import { WristGauge } from './wrist-gauge';
 import { measureHand, type HandMeasurement, type WristState } from './wrist-pose';
@@ -60,8 +61,6 @@ const FADE_IN_MS = 150;
 /** a landmark jump (in hand lengths) that the image motion contradicts must persist this many frames */
 const JUMP = 0.35;
 const JUMP_FRAMES = 4;
-/** the same for the turn about the arm, in radians per frame */
-const TURN_JUMP = 1.2;
 /** frames with only some other hand in view before switching to it */
 const SWITCH_FRAMES = 20;
 /** correct the pose by at most this much time at once, so a slow detector does not make it twitch */
@@ -100,7 +99,7 @@ export class WristTracker {
 
   private readonly motion = new ArmMotion();
   private readonly selector = new HandSelector();
-  private readonly turnFilter = new OneEuro();
+  private readonly turn = new TurnFilter();
   private readonly pitchFilter = new OneEuro();
   private frameWidth = 0;
   private frameHeight = 0;
@@ -109,12 +108,13 @@ export class WristTracker {
   private lastResult = 0;
   /** how the arm has moved since the frame the detector is working on */
   private carry: Similarity = IDENTITY;
+  /** and how long ago that was, in seconds */
+  private carriedFor = 0;
   /** that frame itself, while there is no wrist yet whose motion could be followed */
   private submitted: GrayLevel[] | null = null;
   private lastGood = 0;
   private atEdge = false;
   private jumps = 0;
-  private turnJumps = 0;
   private elsewhere = 0;
   /** the palm has been inside the frame since this wrist was picked up */
   private seenWhole = false;
@@ -141,12 +141,11 @@ export class WristTracker {
     this.side = null;
     this.basis = 'hold';
     this.centreOffset = this.bend = 0;
-    this.jumps = this.turnJumps = this.elsewhere = 0;
+    this.jumps = this.elsewhere = 0;
     this.seenWhole = false;
     this.carry = IDENTITY;
     this.motion.reset();
     this.selector.reset();
-    this.turnFilter.reset();
     this.pitchFilter.reset();
   }
 
@@ -172,7 +171,13 @@ export class WristTracker {
     const before = this.state;
     const followed = before && this.motion.follow(pixels.previousGray, pixels, before, this.size.a);
     const moved = followed !== null;
+    this.carriedFor += dt;
     if (followed) {
+      // a turning arm gets narrower, which the pixels alone cannot tell from getting smaller
+      this.turn.predict(dt);
+      const zoom = followed.pxPerMeter / before.pxPerMeter;
+      followed.pxPerMeter = before.pxPerMeter * Math.pow(zoom, this.turn.calm);
+      followed.turn = this.turn.angle;
       this.state = followed;
       this.carry = compose(motionBetween(before, followed), this.carry);
     }
@@ -180,7 +185,8 @@ export class WristTracker {
     let fix: LandmarkFix | null = null;
     if (result) {
       this.hand = this.pickHand(frame, delayed ? carryHands(result, this.carry, width, height) : result, moved);
-      fix = this.hand && this.applyLandmarks(this.hand, frame, Math.min(elapsed(this.lastResult, time), MAX_FIX_S), moved);
+      const age = delayed ? this.carriedFor : 0;
+      fix = this.hand && this.applyLandmarks(this.hand, frame, elapsed(this.lastResult, time), age, moved);
       this.lastResult = time;
       // a wrist just found in an earlier frame has moved on since
       if (!before && this.state && delayed) {
@@ -189,6 +195,7 @@ export class WristTracker {
     }
     if (submitted) {
       this.carry = IDENTITY;
+      this.carriedFor = 0;
       this.submitted = this.state ? null : pixels.keepGray();
     }
     // between two answers of the detector, the image motion speaks for the hand
@@ -217,10 +224,8 @@ export class WristTracker {
   private configure(options: WristTrackerOptions) {
     this.options = options;
     this.gauge.setPrior(options.halfWidth, options.thick);
-    for (const f of [this.turnFilter, this.pitchFilter]) {
-      f.minCutoff = 4 * Math.pow(0.0625, options.smoothing);
-      f.beta = 0.1 + options.responsiveness;
-    }
+    this.pitchFilter.minCutoff = 4 * Math.pow(0.0625, options.smoothing);
+    this.pitchFilter.beta = 0.1 + options.responsiveness;
   }
 
   private pickHand({ width, height }: TrackerFrame, result: HandResult | null, moved: boolean) {
@@ -236,11 +241,15 @@ export class WristTracker {
     return hand;
   }
 
-  /** Pull the pose toward the hand landmarks; null if they are not to be believed. */
+  /**
+   * Pull the pose toward the hand landmarks; null if they are not to be believed.
+   * @param interval seconds since the last ones; @param age how long ago these were true
+   */
   private applyLandmarks(
     hand: TrackedHand,
     { width, height, time }: TrackerFrame,
-    dt: number,
+    interval: number,
+    age: number,
     moved: boolean,
   ): LandmarkFix | null {
     const { state } = this;
@@ -253,7 +262,8 @@ export class WristTracker {
     const side = hand.realRight ? 'right' : 'left';
     if (!state) {
       this.side = side;
-      this.state = { ...m, turn: this.turnFilter.filter(m.turn, time), pitch: this.pitchFilter.filter(m.pitch, time) };
+      this.turn.start(m.turn);
+      this.state = { ...m, pitch: this.pitchFilter.filter(m.pitch, time) };
       return { measured: m, jumped: true };
     }
 
@@ -272,22 +282,15 @@ export class WristTracker {
     let gain = (base + (0.7 - base) * urgency) * m.trust;
     if (!moved) gain = Math.max(gain, 0.6); // nothing else to go by
     if (jumped) gain = 1;
-    const k = perFrame(gain, dt);
+    const k = perFrame(gain, Math.min(interval, MAX_FIX_S));
     state.x += dx * k;
     state.y += dy * k;
     state.angle += angleDiff(angle, state.angle) * k;
     state.pxPerMeter *= Math.pow(m.pxPerMeter / state.pxPerMeter, k);
     state.pitch = this.pitchFilter.filter(m.pitch, time);
 
-    // a wrist cannot turn half-way round between two frames
-    const turnStep = angleDiff(m.turn, state.turn);
-    const flipped = Math.abs(turnStep) > TURN_JUMP;
-    if (!flipped) this.turnJumps = 0;
-    if (!flipped || ++this.turnJumps >= JUMP_FRAMES) {
-      if (flipped) this.turnFilter.reset();
-      state.turn = this.turnFilter.filter(state.turn + turnStep, time);
-      this.side = side;
-    }
+    if (this.turn.observe(m.turn, age, interval, smoothing)) this.side = side;
+    state.turn = this.turn.angle;
     return { measured: m, jumped };
   }
 
@@ -306,16 +309,25 @@ export class WristTracker {
     if (edges.halfWidth === null) return edges; // one side only: it places the arm but cannot size it
     this.taper += (clamp(edges.taper, 0, 0.2) - this.taper) * 0.1 * k;
     const width = edges.halfWidth / state.pxPerMeter;
+    const { confidence, size } = this.gauge;
+    if (confidence === 1) {
+      const { a, b } = size;
+      this.turn.observeOutline(clamp((width ** 2 - b ** 2) / (a ** 2 - b ** 2), 0, 1), dt);
+      state.turn = this.turn.angle;
+    }
+    const { calm } = this.turn;
     if (fix) {
       const m = fix.measured;
       const across = Math.cos(state.angle) * (state.y - m.y) - Math.sin(state.angle) * (state.x - m.x);
       this.centreOffset = clamp(across / m.pxPerMeter, -0.03, 0.03);
       this.bend = clamp(angleDiff(state.angle, m.angle), -1.2, 1.2);
-      if (m.trust === 1) this.gauge.add(width, state.turn, edges.quality);
+      if (m.trust === 1) this.gauge.add(width, state.turn, edges.quality * calm);
     }
     // The wrist does not change size, so once it is known its visible width tells how close the arm
-    // is: steadier than the landmarks at an angle, and all there is without them.
-    state.pxPerMeter *= Math.pow(clamp(width / expected, 0.8, 1.25), k * this.gauge.confidence);
+    // is: steadier than the landmarks at an angle, and all there is without them. But not while it
+    // turns, when the width changes for another reason.
+    const now = this.gauge.visibleHalfWidth(state.turn);
+    state.pxPerMeter *= Math.pow(clamp(width / now, 0.8, 1.25), k * confidence * calm);
     return edges;
   }
 

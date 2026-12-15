@@ -1,5 +1,4 @@
-import { clamp, mean } from '@/lib/math/scalar';
-import { cross, norm, sub, type Vec3 } from '@/lib/math/vec3';
+import { mean } from '@/lib/math/scalar';
 import type { Point3 } from './types';
 
 /** Landmarks of the palm: wrist and the four knuckles. They move as one rigid, nearly flat piece. */
@@ -25,13 +24,13 @@ const DET = UU * VV - UV * UV;
 export const HAND_LENGTH = mean(TEMPLATE.slice(1).map(([u]) => u));
 
 /**
- * How the flat palm appears in the image. MediaPipe's metric landmarks change size with the
- * viewing angle (by a factor of two when the hand is seen from the side), the palm does not.
+ * Pixels per metre at the palm, from landmarks in pixels. MediaPipe's metric landmarks change size
+ * with the viewing angle (by a factor of two when the hand is seen from the side), the palm does not.
  * Turning a flat shape only ever shortens it, and never along its turning axis, so the longest
  * stretch of the template → image map is the true scale, whatever the angle.
  */
-export function fitPalm(lm: Point3[], W: number, H: number) {
-  const pts = PALM.map((i) => [lm[i].x * W, lm[i].y * H]);
+export function palmScale(lm: Point3[]) {
+  const pts = PALM.map((i) => [lm[i].x, lm[i].y]);
   const mx = mean(pts.map((p) => p[0]));
   const my = mean(pts.map((p) => p[1]));
   let xu = 0, xv = 0, yu = 0, yv = 0;
@@ -46,21 +45,5 @@ export function fitPalm(lm: Point3[], W: number, H: number) {
   const E = ax * ax + ay * ay;
   const G = cx * cx + cy * cy;
   const F = ax * cx + ay * cy;
-  const pxPerMeter = Math.sqrt((E + G) / 2 + Math.hypot((E - G) / 2, F)) || 1;
-  return {
-    pxPerMeter,
-    /** visible palm width over its true width, −1..1; + when the thumb is clockwise from the fingers */
-    width: clamp((ax * cy - ay * cx) / (Math.sqrt(E) || 1) / pxPerMeter, -1, 1),
-  };
-}
-
-export const toVec3 = (p: Point3): Vec3 => [p.x, p.y, p.z];
-
-/**
- * Unit normal of the palm from the metric landmarks. In raw image axes it points out of the palm of
- * a right hand, and out of the back of a left one.
- */
-export function palmNormal(wlm: Point3[]) {
-  const wrist = toVec3(wlm[0]);
-  return norm(cross(sub(toVec3(wlm[5]), wrist), sub(toVec3(wlm[17]), wrist)));
+  return Math.sqrt((E + G) / 2 + Math.hypot((E - G) / 2, F)) || 1;
 }
