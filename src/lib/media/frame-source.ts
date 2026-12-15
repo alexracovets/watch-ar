@@ -1,8 +1,10 @@
-import * as THREE from 'three';
+import type * as THREE from 'three';
 import { DemoHand } from '@/lib/demo/demo-hand';
 import { DetectorClient } from '@/lib/tracking/detector-client';
+import type { HandResult, WristSpot } from '@/lib/tracking/types';
 import type { Detection } from '@/lib/tracking/wrist-tracker';
 import { FrameSampler } from '@/lib/vision/frame-sampler';
+import { FrameQueue, frameTexture, type Shot } from './frame-queue';
 
 export type SourceMode = 'camera' | 'clip' | 'demo';
 
@@ -15,6 +17,12 @@ export interface CameraInfo {
 export interface CameraChoice {
   id?: string;
   facing?: 'user' | 'environment';
+}
+
+/** News from the detector, and when the frame it comes with was taken. */
+export interface SourceFrame extends Detection {
+  /** milliseconds */
+  time: number;
 }
 
 /**
@@ -34,9 +42,11 @@ export class FrameSource {
   /** low-res pixels of the frame `next` returned last */
   readonly pixels = new FrameSampler();
 
-  private readonly cameraCanvas: HTMLCanvasElement;
-  private readonly cameraCtx: CanvasRenderingContext2D;
-  private cameraTexture: THREE.CanvasTexture;
+  private readonly queue = new FrameQueue();
+  /** the frame the detector is working on */
+  private asked: Shot | null = null;
+  /** an answer about a frame that was shown without it, to be passed on with the next one */
+  private late: HandResult | null = null;
   private readonly demoTexture: THREE.CanvasTexture;
   private stream: MediaStream | null = null;
   private detector: DetectorClient | null = null;
@@ -49,14 +59,12 @@ export class FrameSource {
     this.video.playsInline = true;
     this.video.muted = true;
     this.demo = new DemoHand(1280, 720);
-    this.cameraCanvas = document.createElement('canvas');
-    this.cameraCtx = this.cameraCanvas.getContext('2d', { alpha: false })!;
-    this.cameraTexture = frameTexture(this.cameraCanvas);
     this.demoTexture = frameTexture(this.demo.canvas);
   }
 
+  /** the picture to show; another one with every frame */
   get texture(): THREE.Texture {
-    return this.mode === 'demo' ? this.demoTexture : this.cameraTexture;
+    return (this.mode !== 'demo' && this.queue.current?.texture) || this.demoTexture;
   }
 
   /** Load the hand detector; once is enough. The picture runs without it until it is there. */
@@ -100,7 +108,8 @@ export class FrameSource {
     await this.video.play();
     this.mode = mode;
     this.lastVideoTime = -1;
-    this.grabFrame();
+    this.queue.add(this.video, performance.now());
+    this.show(this.queue.advance(performance.now())!);
   }
 
   /** The plain camera picture, without the watch, for replaying later. Null when there is no camera. */
@@ -134,43 +143,44 @@ export class FrameSource {
     await this.detector?.setConfidence(c);
   }
 
-  /** Copy the current video frame; its size changes when a phone is rotated. */
-  private grabFrame() {
-    const { videoWidth: w, videoHeight: h } = this.video;
-    if (w !== this.cameraCanvas.width || h !== this.cameraCanvas.height) {
-      this.cameraCanvas.width = w;
-      this.cameraCanvas.height = h;
-      // a texture cannot change size once uploaded
-      this.cameraTexture.dispose();
-      this.cameraTexture = frameTexture(this.cameraCanvas);
-    }
-    this.width = w;
-    this.height = h;
-    this.cameraCtx.drawImage(this.video, 0, 0);
-    this.cameraTexture.needsUpdate = true;
+  /** Measure a frame that goes on screen; its size changes when a phone is rotated. */
+  private show({ canvas }: Shot) {
+    this.width = canvas.width;
+    this.height = canvas.height;
+    this.pixels.sample(canvas, this.width, this.height);
   }
 
   /**
    * Move on to the next frame (or step the demo hand); null when there is no new one yet. Hands are
-   * looked for in the background, so what is returned may have been found in an earlier frame.
-   * @param searching no wrist is followed yet
+   * looked for in the background: a frame waits for its answer in the queue, but if that takes too
+   * long, it is returned without, and the answer comes with a later one.
+   * @param searching no wrist is followed yet; @param wrist where it is, or was a moment ago
    */
-  next(now: number, searching: boolean): Detection | null {
+  next(now: number, searching: boolean, wrist: WristSpot | null): SourceFrame | null {
     if (this.mode === 'demo') {
       const r = this.demo.step(now);
       this.demoTexture.needsUpdate = true;
       this.pixels.sample(this.demo.canvas, this.width, this.height);
-      return { result: r, submitted: true, delayed: false };
+      return { result: r, submitted: true, delayed: false, time: now };
     }
     const { video, detector } = this;
     if (!this.mode || video.readyState < 2 || video.currentTime === this.lastVideoTime) return null;
     this.lastVideoTime = video.currentTime;
-    this.grabFrame();
-    this.pixels.sample(this.cameraCanvas, this.width, this.height);
-    if (!detector) return { result: null, submitted: false, delayed: false };
-    const earlier = detector.take();
-    const submitted = detector.submit(this.cameraCanvas, this.pixels.meanColor(), now, searching);
-    return { result: earlier ?? detector.take(), submitted, delayed: earlier !== null };
+    const newest = this.queue.add(video, now);
+    this.takeAnswer();
+    if (detector?.submit(newest.canvas, this.pixels.meanColor(), now, searching, wrist)) {
+      newest.asked = true;
+      this.asked = newest;
+      this.takeAnswer(); // on the main thread it is there at once
+    }
+    const shot = this.queue.advance(now);
+    if (!shot) return null;
+    this.show(shot);
+    const { late } = this;
+    this.late = null;
+    return shot.result
+      ? { result: shot.result, submitted: true, delayed: false, time: shot.time }
+      : { result: late, submitted: shot.asked, delayed: late !== null, time: shot.time };
   }
 
   /** Calls back whenever there may be a new frame to show. @returns a function that stops it */
@@ -194,7 +204,19 @@ export class FrameSource {
     return () => video.cancelVideoFrameCallback(handle);
   }
 
+  /** Attach the detector's answer to the frame it is about. */
+  private takeAnswer() {
+    const answer = this.detector?.take() ?? null;
+    const shot = this.asked;
+    if (!answer || !shot) return;
+    this.asked = null;
+    if (shot.shown) this.late = answer;
+    else shot.result = answer;
+  }
+
   private stop() {
+    this.queue.clear();
+    this.asked = this.late = null;
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.video.srcObject = null;
@@ -204,15 +226,6 @@ export class FrameSource {
       this.clipUrl = null;
     }
   }
-}
-
-function frameTexture(canvas: HTMLCanvasElement) {
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  // mipmaps would be rebuilt for every frame
-  texture.generateMipmaps = false;
-  texture.minFilter = THREE.LinearFilter;
-  return texture;
 }
 
 let instance: FrameSource | null = null;

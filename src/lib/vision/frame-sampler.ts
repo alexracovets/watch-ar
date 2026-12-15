@@ -8,6 +8,18 @@ export interface GrayLevel {
   data: Float32Array;
 }
 
+/** brightness between the pixels; NaN outside the image */
+export function bilinear(img: GrayLevel, x: number, y: number) {
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  if (x0 < 0 || y0 < 0 || x0 + 1 >= img.w || y0 + 1 >= img.h) return NaN;
+  const fx = x - x0;
+  const fy = y - y0;
+  const i = y0 * img.w + x0;
+  const d = img.data;
+  return (d[i] * (1 - fx) + d[i + 1] * fx) * (1 - fy) + (d[i + img.w] * (1 - fx) + d[i + img.w + 1] * fx) * fy;
+}
+
 /**
  * One low-res readback per video frame, shared by everything that looks at pixels: brightness and
  * tint for the lighting, RGB for the arm edges, and a grey pyramid for the motion tracker.
@@ -55,8 +67,9 @@ export class FrameSampler {
     return X < 0 || Y < 0 || X >= this.w || Y >= this.h ? -1 : (Y * this.w + X) * 4;
   }
 
-  /** mean colour of the frame, 0..255 per channel */
+  /** mean colour of the frame, 0..255 per channel; mid-grey before the first one */
   meanColor(): [number, number, number] {
+    if (!this.rgba.length) return [128, 128, 128];
     const sum: [number, number, number] = [0, 0, 0];
     const stride = 4 * 7; // every 7th pixel is plenty
     let n = 0;

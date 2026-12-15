@@ -4,17 +4,16 @@ import { useState, type RefObject } from 'react';
 import { Canvas } from '@react-three/fiber';
 import { useTryOnStore } from '@/store/tryon-store';
 import { CaptureBridge } from './CaptureBridge';
+import { WATCH_EXPOSURE } from './exposure';
 import { FrameCamera } from './FrameCamera';
 import { FrameClock } from './FrameClock';
 import { SceneLights } from './SceneLights';
 import { TrackingDriver } from './TrackingDriver';
 import { VideoBackground } from './VideoBackground';
+import { WatchOverlay } from './WatchOverlay';
 import { WatchSlot } from './WatchSlot';
 import { WristRig } from './rig/WristRig';
 import { createTrackingFrame } from './tracking-frame';
-
-/** Keeps white dials from clipping; the video is not tone-mapped, so only the watch is affected. */
-const WATCH_EXPOSURE = 0.6;
 
 interface TryOnSceneProps {
   className?: string;
@@ -22,8 +21,8 @@ interface TryOnSceneProps {
 }
 
 /**
- * The AR scene: orthographic camera in video pixels, the video as background, and the wrist
- * rig (depth-only arm occluder + watch) driven by hand tracking.
+ * The AR scene: a camera whose picture plane is the video in pixels, the video as background, and
+ * over it the wrist rig (depth-only arm occluder + watch) driven by hand tracking.
  */
 export default function TryOnScene({ className, debugCanvasRef }: TryOnSceneProps) {
   const { width, height } = useTryOnStore((s) => s.frame);
@@ -32,11 +31,13 @@ export default function TryOnScene({ className, debugCanvasRef }: TryOnSceneProp
   return (
     <Canvas className={className} frameloop="demand" dpr={[1, 2]} gl={{ antialias: true, toneMappingExposure: WATCH_EXPOSURE }}>
       <FrameCamera width={width} height={height} />
-      <SceneLights tracking={tracking} />
-      <VideoBackground tracking={tracking} />
-      <WristRig tracking={tracking}>
-        <WatchSlot tracking={tracking} />
-      </WristRig>
+      <VideoBackground />
+      <WatchOverlay tracking={tracking}>
+        <SceneLights tracking={tracking} />
+        <WristRig tracking={tracking}>
+          <WatchSlot tracking={tracking} />
+        </WristRig>
+      </WatchOverlay>
       <TrackingDriver tracking={tracking} debugCanvasRef={debugCanvasRef} />
       <FrameClock />
       <CaptureBridge />

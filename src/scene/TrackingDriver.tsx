@@ -20,10 +20,10 @@ interface TrackingDriverProps {
 
 /**
  * The per-frame pipeline: new video frame → wrist tracker → rig transform, plus the lighting
- * estimate, debug overlay and HUD stats. Runs before the scene parts (priority -1).
+ * estimate, debug overlay and HUD stats. Runs before the scene parts (priority -2).
  */
 export function TrackingDriver({ tracking, debugCanvasRef }: TrackingDriverProps) {
-  const loop = useRef({ frame: 0, fpsT: 0, fpsN: 0 });
+  const loop = useRef({ frame: 0, fpsT: 0, fpsN: 0, time: 0 });
 
   // another source may show another person
   const session = useTryOnStore((s) => s.session);
@@ -42,13 +42,23 @@ export function TrackingDriver({ tracking, debugCanvasRef }: TrackingDriverProps
     const L = loop.current;
 
     // 1) track
-    const next = source.next(now, tracker.searching);
+    const next = source.next(now, tracker.searching, tracker.spot);
     const { width, height, pixels } = source;
     if (next) {
       L.fpsN++;
       store.setFrameSize(width, height);
-      tracker.update({ pixels, width, height, time: now }, next, trackerOptions(cfg));
+      const before = tracker.opacity > 0 ? tracker.state : null;
+      tracker.update({ pixels, width, height, time: next.time }, next, trackerOptions(cfg));
       stats.add(tracker);
+      const after = tracker.state;
+      const dt = (next.time - L.time) / 1000;
+      L.time = next.time;
+      if (before && after && dt > 0) {
+        // averaged over two frames: a correction of the pose is not a movement
+        const { velocity } = tracking;
+        velocity.x += ((view.mirror ? -1 : 1) * (after.x - before.x) / dt - velocity.x) / 2;
+        velocity.y += ((before.y - after.y) / dt - velocity.y) / 2;
+      } else tracking.velocity.set(0, 0);
       if (watch.autoLight && ++L.frame % 4 === 0) {
         const { state, size } = tracker;
         light.update(
@@ -102,7 +112,7 @@ export function TrackingDriver({ tracking, debugCanvasRef }: TrackingDriverProps
       L.fpsT = now;
       L.fpsN = 0;
     }
-  }, -1);
+  }, -2);
 
   return null;
 }

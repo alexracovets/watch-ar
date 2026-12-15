@@ -66,6 +66,6 @@ export class HandSelector {
     this.vote = same ? clamp(this.vote + signed, -VOTE_CAP, VOTE_CAP) : signed;
     // a chosen side is the user's word against the model's
     const realRight = pref === 'any' ? this.vote > 0 : pref === 'right';
-    return { lm: result.landmarks[best], wlm: result.worldLandmarks[best], realRight, mislabelled: right !== realRight };
+    return { lm: result.landmarks[best], wlm: result.worldLandmarks[best], realRight, score, mislabelled: right !== realRight };
   }
 }

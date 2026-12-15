@@ -11,7 +11,8 @@ import { RangeFields } from './RangeFields';
 export function WatchAppearanceSettings() {
   const watch = useTryOnStore((s) => s.watch);
   const setWatch = useTryOnStore((s) => s.setWatch);
-  const canTint = WATCHES[watch.index].strapMats.length > 0;
+  const { strapMats, strapColor: ownColor, credit } = WATCHES[watch.index];
+  const canTint = strapMats.length > 0;
   return (
     <SettingsCard title="Appearance">
       {canTint && (
@@ -19,7 +20,7 @@ export function WatchAppearanceSettings() {
           label="Strap colour"
           value={watch.strapColor}
           onValueChange={(strapColor) => setWatch({ strapColor })}
-          onReset={() => setWatch({ strapColor: WATCHES[watch.index].strapColor })}
+          onReset={() => setWatch({ strapColor: ownColor })}
         />
       )}
       <RangeFields controls={WATCH_LOOK_CONTROLS} values={watch} onChange={(k, v) => setWatch({ [k]: v })} />
@@ -29,6 +30,15 @@ export function WatchAppearanceSettings() {
         checked={watch.autoLight}
         onCheckedChange={(autoLight) => setWatch({ autoLight })}
       />
+      {credit && (
+        <p className="text-xs text-muted-foreground">
+          3D model by{' '}
+          <a href={credit.url} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+            {credit.author}
+          </a>
+          , CC BY 4.0
+        </p>
+      )}
     </SettingsCard>
   );
 }

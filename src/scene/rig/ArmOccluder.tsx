@@ -17,7 +17,7 @@ export function ArmOccluder({ tracking }: { tracking: TrackingFrame }) {
     // stay under the strap even when it is set tighter than the skin
     u.uInset.value = Math.min(0.985, useTryOnStore.getState().watch.snug * 0.97);
     u.uY0.value = -3.5 * tracking.along2local;
-  });
+  }, -1);
 
   return <mesh geometry={geometry} material={material} renderOrder={0} frustumCulled={false} />;
 }

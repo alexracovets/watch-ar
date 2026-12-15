@@ -2,13 +2,14 @@ import { angleDiff, clamp } from '@/lib/math/scalar';
 import { compose, IDENTITY, type Similarity } from '@/lib/math/similarity';
 import { findArmEdges, type ArmEdges } from '@/lib/vision/arm-edges';
 import type { FrameSampler, GrayLevel } from '@/lib/vision/frame-sampler';
+import { SkinRoll, type ArmView } from '@/lib/vision/skin-roll';
 import { ArmMotion, motionBetween } from './arm-motion';
 import { carryHands } from './carry-hands';
 import { HandSelector } from './hand-selector';
 import { OneEuro } from './one-euro';
 import { HAND_LENGTH } from './palm-fit';
-import { TurnFilter } from './turn-filter';
-import type { HandPreference, HandResult, TrackedHand } from './types';
+import { TurnFilter, type SeenTurn } from './turn-filter';
+import type { HandPreference, HandResult, TrackedHand, WristSpot } from './types';
 import { WristGauge } from './wrist-gauge';
 import { measureHand, type HandMeasurement, type WristState } from './wrist-pose';
 
@@ -56,25 +57,33 @@ interface LandmarkFix {
 const HOLD_MS = 500;
 /** …but not when it was last seen leaving the frame */
 const HOLD_AT_EDGE_MS = 80;
-/** …nor when the arm is still there, but showing a side nobody knows */
-const HOLD_TURNED_MS = 180;
+/** …nor when the arm is seen turning, and nothing tells how far */
+const HOLD_TURNED_MS = 110;
 /** after this long without knowing how the wrist is turned, the next look at the hand starts afresh */
 const FORGET_MS = 120;
 const FADE_OUT_MS = 350;
+const FADE_TURNED_MS = 100;
 const FADE_IN_MS = 150;
-/** a landmark jump (in hand lengths) that the image motion contradicts must persist this many frames */
+/** …and back in sooner when it was gone for less than this: a blink should be as short as it can */
+const BLINK_MS = 400;
+const FADE_BACK_MS = 60;
+/** a landmark jump (in hand lengths) that the image motion contradicts must persist this long, seconds */
 const JUMP = 0.35;
-const JUMP_FRAMES = 4;
+const JUMP_S = 0.13;
 /** bend of the wrist, in radians, at which the hand's slope still tells a third about the forearm's */
 const TELLING_BEND = 0.5;
 /** steepest slope of the forearm into the picture; a measured steeper one is an error */
 const MAX_PITCH = 0.5;
 /** a hand pointing this much elsewhere than the forearm should, radians, means that the wrist bends */
 const BENDING = 0.3;
+/** no wrist bends further than this */
+const MAX_BEND = 1.6;
 /** an arm that seems to get smaller or bigger faster than this is turning; logarithm per second */
 const MAX_ZOOM_RATE = 1.5;
 /** how long the bend of the wrist is remembered without seeing the arm's edges, seconds */
 const LESSON_S = 0.7;
+/** a lost wrist is looked for where it was for this long */
+const REMEMBER_MS = 1500;
 /** frames with only some other hand in view before switching to it */
 const SWITCH_FRAMES = 20;
 /** correct the pose by at most this much time at once, so a slow detector does not make it twitch */
@@ -86,8 +95,23 @@ const MAX_FIX_S = 0.05;
  */
 const SAME_SKIN = 0.98;
 const SIMILAR_SKIN = 0.97;
+/** below this, the arm has certainly turned; it also has when its skin goes round this fast, radians per second */
+const OTHER_SKIN = 0.93;
+const TURNING_RATE = 3.5;
+/** the last view of the hand cannot be the present one if the arm has turned this far since, radians */
+const MAX_RECALLED_TURN = 0.35;
+/** …or is this far from where the image motion has it, hand lengths */
+const MAX_RECALLED_SHIFT = 0.06;
 /** how far the arm's visible width may be off for it to still be seen from the same side */
 const WIDTH_TOLERANCE = 1.15;
+/** without the hand, the rotation is followed by the skin while it is at least this certain… */
+const FOLLOWED_SKIN = 0.2;
+/** …and the error that has added up is below this, radians: so much per radian turned and per second */
+const MAX_DRIFT = 0.5;
+const DRIFT_PER_TURN = 0.15;
+const DRIFT_PER_S = 0.1;
+/** a hand that is no good for the position still confirms the rotation if it agrees this well, radians */
+const CONFIRMS = 0.7;
 /** share of the palm that must be in the frame for its landmarks to correct a known pose */
 const MIN_TRUST = 0.6;
 const MIN_EDGE_QUALITY = 0.35;
@@ -127,6 +151,7 @@ export class WristTracker {
   edges: ArmEdges | null = null;
 
   private readonly motion = new ArmMotion();
+  private readonly skin = new SkinRoll();
   private readonly selector = new HandSelector();
   private readonly turn = new TurnFilter();
   private readonly pitchFilter = new OneEuro();
@@ -140,10 +165,19 @@ export class WristTracker {
   /** that frame itself, while there is no wrist yet whose motion could be followed */
   private submitted: GrayLevel[] | null = null;
   private lastGood = 0;
+  /** the last pose that did not just rest on the one before, and when that was */
+  private known: WristState | null = null;
+  private knownAt = 0;
   private atEdge = false;
-  /** the arm is followed, but how it is turned is not known */
+  /** the arm has been seen turning, but how far is not known */
   private turned = false;
-  private jumps = 0;
+  private confirmed = false;
+  private hiddenAt = -Infinity;
+  /** for how long the pose has not been known, milliseconds of looking */
+  private unseen = 0;
+  /** how far off `turn` may be by now, radians: grows while only the skin tells it */
+  private drift = 0;
+  private jumpedFor = 0;
   private elsewhere = 0;
   /** the palm has been inside the frame since this wrist was picked up */
   private seenWhole = false;
@@ -162,6 +196,8 @@ export class WristTracker {
     this.opacity = 0;
     this.gauge.reset();
     this.lastTime = this.lastResult = 0;
+    this.known = null;
+    this.selector.reset();
   }
 
   /** Let go of the wrist, but remember its size. */
@@ -172,11 +208,11 @@ export class WristTracker {
     this.side = null;
     this.basis = 'hold';
     this.centreOffset = this.bend = this.measured = 0;
-    this.jumps = this.elsewhere = 0;
+    this.jumpedFor = this.elsewhere = 0;
     this.seenWhole = false;
     this.carry = IDENTITY;
     this.motion.reset();
-    this.selector.reset();
+    this.skin.reset();
     this.pitchFilter.reset();
   }
 
@@ -191,6 +227,17 @@ export class WristTracker {
     return this.state === null || this.lastTime > this.lastGood;
   }
 
+  /** Where the wrist is, or was a moment ago: the detector looks there once more. */
+  get spot(): WristSpot | null {
+    const { remembered } = this;
+    return remembered && { ...remembered, halfWidth: this.size.a * remembered.pxPerMeter };
+  }
+
+  /** The last pose that was known, if that is not long ago. */
+  private get remembered() {
+    return this.known && this.lastTime - this.knownAt < REMEMBER_MS ? this.known : null;
+  }
+
   /** Advance by one new video frame. */
   update(frame: TrackerFrame, { result, delayed, submitted }: Detection, options: WristTrackerOptions) {
     const { pixels, width, height, time } = frame;
@@ -199,17 +246,24 @@ export class WristTracker {
       this.frameWidth = width;
       this.frameHeight = height;
     }
-    if (options.hand !== this.options.hand) this.release();
+    if (options.hand !== this.options.hand) {
+      this.release();
+      this.known = null;
+    }
     this.configure(options);
     const dt = elapsed(this.lastTime, time);
     this.lastTime = time;
 
     const before = this.state;
-    const followed = before && this.motion.follow(pixels.previousGray, pixels, before, this.size.a);
+    const followed = before && this.motion.follow(pixels.previousGray, pixels, before, this.size.a, this.bend);
     const moved = followed !== null;
+    /** what the skin says about the rotation since the last frame */
+    let rolled: SeenTurn | null = null;
     if (followed) {
+      const seen = this.skin.measure(pixels, this.armView(followed), this.turn.rate * dt);
+      rolled = seen && { by: this.gauge.turnedBy(before.turn, seen.roll), certainty: seen.certainty };
+      this.turn.predict(dt, rolled);
       // a turning arm gets narrower, which the pixels alone cannot tell from getting smaller
-      this.turn.predict(dt);
       const zoom = Math.log(followed.pxPerMeter / before.pxPerMeter);
       const fastest = MAX_ZOOM_RATE * dt;
       followed.pxPerMeter = before.pxPerMeter * Math.exp(fastest * Math.tanh(zoom / fastest) * this.turn.calm);
@@ -235,10 +289,12 @@ export class WristTracker {
     }
     // between two answers of the detector, the image motion speaks for the hand
     const coasting = !result && moved && this.basis === 'hand';
-    const anchored = followed && !fix && !coasting ? this.motion.reanchor(pixels, followed) : null;
+    const recalled = followed && !fix && !coasting ? this.motion.reanchor(pixels, followed) : null;
+    const anchored = recalled && this.isPlausible(recalled, followed!) ? recalled : null;
     if (anchored) this.state = anchored.state;
-    const anchoredScale = anchored?.state.pxPerMeter;
+    const asRecalled = anchored && { ...anchored.state };
     this.edges = this.state && options.autoFit && (fix || moved) ? this.applyEdges(this.state, pixels, fix, dt) : null;
+    if (asRecalled && this.state) this.motion.amend(asRecalled, this.state);
     if (this.edges?.halfWidth) this.measured = 1;
     else {
       // what the edges taught about this pose grows stale while they cannot be seen
@@ -249,29 +305,79 @@ export class WristTracker {
     }
 
     // Without the hand, the pose is only known as long as the arm looks as it did when the hand was
-    // last seen. Once it has turned, nothing tells by how much: no watch is better than a wrong one.
+    // last seen, or its skin was seen turning all the way since. Once that is lost, nothing tells how
+    // it is turned: no watch is better than a wrong one.
     const { state } = this;
     const sameSide =
       anchored &&
-      anchoredScale &&
+      asRecalled &&
       state &&
-      (anchored.likeness > SAME_SKIN || (anchored.likeness > SIMILAR_SKIN && this.hasWidth(state.turn, anchoredScale)));
-    const sameView = sameSide && this.motion.looksLikeArm(pixels, state);
-    this.basis = fix || coasting ? 'hand' : sameView ? 'image' : 'hold';
+      (anchored.likeness > SAME_SKIN || (anchored.likeness > SIMILAR_SKIN && this.hasWidth(state.turn, asRecalled.pxPerMeter)));
+    const isArm = !fix && !coasting && state && this.motion.looksLikeArm(pixels, state);
+    const sameView = sameSide && isArm;
+    const confirmed = isArm && this.confirmsTurn(state.turn, frame, result !== null);
+    if (fix || coasting || sameView || confirmed) this.drift = 0;
+    else if (rolled && rolled.certainty > FOLLOWED_SKIN) this.drift += DRIFT_PER_TURN * Math.abs(rolled.by) + DRIFT_PER_S * dt;
+    else this.drift = Infinity;
+    if (sameView) state.turn = this.turn.settle(anchored.turn);
+    this.basis = fix || coasting ? 'hand' : sameView || (isArm && this.drift < MAX_DRIFT) ? 'image' : 'hold';
     if (this.basis === 'hold') {
       // keep up with the arm, but not with its size: while it turns, that cannot be told
       if (before && state && moved) this.state = { ...state, pxPerMeter: before.pxPerMeter };
       else this.state = before;
-      this.turned = moved;
+      const turning =
+        (recalled && recalled.likeness < OTHER_SKIN) ||
+        Math.max(Math.abs(rolled?.by ?? 0) / dt, Math.abs(this.turn.rate)) > TURNING_RATE;
+      this.turned ||= moved && turning;
     } else if (state) {
+      this.turned = false;
       // distance from the wrist to the nearest frame edge, in wrist half-widths; < 0 outside
       const { x, y, pxPerMeter } = state;
       const clearance = Math.min(x, y, width - x, height - y) / (this.size.a * pxPerMeter);
       this.atEdge = clearance < 1;
       if (clearance > -1) this.lastGood = time;
-      this.motion.remember(pixels, state, this.size.a, time, this.basis === 'hand');
+      this.motion.remember(pixels, state, this.size.a, time, this.basis === 'hand', this.bend);
     }
-    this.updateOpacity(time, dt);
+    if (this.state) {
+      const view = this.armView(this.state);
+      this.skin.remember(pixels, view);
+      if (this.basis !== 'hold') {
+        this.known = { ...this.state };
+        this.knownAt = time;
+      }
+    }
+    this.updateOpacity(dt);
+  }
+
+  /**
+   * Does the hand in view, though refused as a guide because it is cut off by the frame or out of place,
+   * agree with how the wrist is taken to be turned? Its word holds until the detector's next one.
+   */
+  private confirmsTurn(turn: number, { width, height }: TrackerFrame, news: boolean) {
+    if (news) {
+      const seen = this.hand && measureHand(this.hand, width, height, this.options.swapSide).turn;
+      this.confirmed = seen !== null && Math.abs(angleDiff(seen, turn)) < CONFIRMS;
+    }
+    return this.confirmed;
+  }
+
+  /** May the arm be back at (or still in) the pose it was remembered in, going by how it moved since? */
+  private isPlausible({ state, turn }: { state: WristState; turn: number }, followed: WristState) {
+    if (Math.abs(Math.log(state.pxPerMeter / followed.pxPerMeter)) > Math.log(WIDTH_TOLERANCE)) return false;
+    // smooth skin looks the same a little further along the arm
+    if (Math.hypot(state.x - followed.x, state.y - followed.y) > MAX_RECALLED_SHIFT * HAND_LENGTH * followed.pxPerMeter) return false;
+    return this.drift === Infinity || Math.abs(angleDiff(turn, followed.turn)) < MAX_RECALLED_TURN + this.drift;
+  }
+
+  /** The forearm as it appears in the image. */
+  private armView({ x, y, angle, turn, pxPerMeter }: WristState): ArmView {
+    return {
+      x,
+      y,
+      angle,
+      halfWidth: this.gauge.visibleHalfWidth(turn) * pxPerMeter,
+      fullHalfWidth: this.size.a * pxPerMeter,
+    };
   }
 
   /** Is the visible arm as wide as it should be, turned like this and seen at this scale? */
@@ -289,11 +395,11 @@ export class WristTracker {
   }
 
   private pickHand({ width, height }: TrackerFrame, result: HandResult | null, moved: boolean) {
-    const { state } = this;
-    const search = state && {
-      x: state.x / width,
-      y: state.y / height,
-      radius: (1.6 * HAND_LENGTH * state.pxPerMeter) / width,
+    const near = this.state ?? this.remembered;
+    const search = near && {
+      x: near.x / width,
+      y: near.y / height,
+      radius: (1.6 * HAND_LENGTH * near.pxPerMeter) / width,
       anywhere: !moved || this.elsewhere > SWITCH_FRAMES,
     };
     const hand = this.selector.pick(result, this.options.hand, search, width / height);
@@ -320,12 +426,22 @@ export class WristTracker {
     if (m.trust >= MIN_TRUST) this.seenWhole = true;
     else if (this.seenWhole || m.trust === 0) return null;
     const side = hand.realRight ? 'right' : 'left';
-    if (!state || (!moved && time - this.lastGood > FORGET_MS) || time - this.lastGood > 2 * FORGET_MS) {
+    // lost, and the whole hand is back in view: believe it at once
+    const found = this.basis === 'hold' && this.drift === Infinity && m.trust === 1 && !hand.mislabelled;
+    if (!state || found || (!moved && time - this.lastGood > FORGET_MS) || time - this.lastGood > 2 * FORGET_MS) {
       // the detector's first look after losing the hand is its worst: no new start from a doubtful one
-      if (state && hand.mislabelled) return null;
+      const known = this.knownNear(m);
+      if ((state || known) && hand.mislabelled) return null;
       this.side = side;
       this.turn.start(m.turn);
       this.state = { ...m, pitch: this.pitchFilter.filter(m.pitch, time) };
+      // a hand that points elsewhere than the arm did a moment ago has bent, the arm is still the same
+      const bent = known ? angleDiff(known.angle, m.angle) : 0;
+      if (Math.abs(bent) > BENDING && Math.abs(bent) < MAX_BEND) {
+        this.state.angle = known!.angle;
+        this.bend = bent;
+        this.measured = 1;
+      }
       return { measured: m, jumped: true };
     }
 
@@ -336,8 +452,8 @@ export class WristTracker {
     const dy = m.y + Math.cos(angle) * shift - state.y;
     const error = Math.hypot(dx, dy) / (HAND_LENGTH * state.pxPerMeter);
     const jumped = error > JUMP;
-    if (!jumped) this.jumps = 0;
-    else if (moved && ++this.jumps < JUMP_FRAMES) return null;
+    if (!jumped) this.jumpedFor = 0;
+    else if (moved && (this.jumpedFor += interval) < JUMP_S) return null;
 
     const base = 0.5 * Math.pow(0.1, smoothing);
     const urgency = Math.min(1, (error / 0.2) ** 2) * responsiveness;
@@ -359,11 +475,17 @@ export class WristTracker {
     const telling = Math.exp(-((this.bend / TELLING_BEND) ** 2));
     state.pitch = this.pitchFilter.filter(clamp(m.pitch, -MAX_PITCH, MAX_PITCH) * telling, time);
     if (!hand.mislabelled) {
-      this.turn.observe(m.turn, delayed, interval, smoothing);
+      this.turn.observe(m.turn, delayed, interval, smoothing, hand.score);
       this.side = side;
     }
     state.turn = this.turn.angle;
     return { measured: m, jumped };
+  }
+
+  /** The last known pose, if this hand can belong to it. */
+  private knownNear({ x, y }: HandMeasurement) {
+    const known = this.remembered;
+    return known && Math.hypot(x - known.x, y - known.y) < HAND_LENGTH * known.pxPerMeter ? known : null;
   }
 
   /** Centre the pose on the visible arm, align it with the forearm, and learn the wrist's size. */
@@ -394,7 +516,7 @@ export class WristTracker {
       const m = fix.measured;
       const across = Math.cos(state.angle) * (state.y - m.y) - Math.sin(state.angle) * (state.x - m.x);
       this.centreOffset = clamp(across / m.pxPerMeter, -0.03, 0.03);
-      this.bend = clamp(angleDiff(state.angle, m.angle), -1.2, 1.2);
+      this.bend = clamp(angleDiff(state.angle, m.angle), -MAX_BEND, MAX_BEND);
       if (m.trust === 1) this.gauge.add(width, state.turn, edges.quality * calm);
     }
     // The wrist does not change size, so once it is known its visible width tells how close the arm
@@ -445,9 +567,16 @@ export class WristTracker {
     return best ?? straight;
   }
 
-  private updateOpacity(time: number, dt: number) {
-    const show = this.state !== null && time - this.lastGood < (this.atEdge ? HOLD_AT_EDGE_MS : this.turned ? HOLD_TURNED_MS : HOLD_MS);
-    this.opacity = clamp(this.opacity + dt * 1000 * (show ? 1 / FADE_IN_MS : -1 / FADE_OUT_MS), 0, 1);
+  private updateOpacity(frameTime: number) {
+    // when the device gets stuck, nothing was seen in the meantime: that is no reason to fade
+    const dt = Math.min(frameTime, MAX_FIX_S);
+    if (this.lastGood === this.lastTime) this.unseen = 0;
+    else this.unseen += dt * 1000;
+    const show = this.state !== null && this.unseen < (this.atEdge ? HOLD_AT_EDGE_MS : this.turned ? HOLD_TURNED_MS : HOLD_MS);
+    if (!show && this.opacity === 1) this.hiddenAt = this.lastTime;
+    const fadeIn = this.lastTime - this.hiddenAt < BLINK_MS ? FADE_BACK_MS : FADE_IN_MS;
+    const fadeOut = this.turned ? FADE_TURNED_MS : FADE_OUT_MS;
+    this.opacity = clamp(this.opacity + dt * 1000 * (show ? 1 / fadeIn : -1 / fadeOut), 0, 1);
     if (!show && this.opacity === 0) this.release();
   }
 }

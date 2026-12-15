@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo } from 'react';
 import { useFrame } from '@react-three/fiber';
+import * as THREE from 'three';
 import { useTryOnStore } from '@/store/tryon-store';
 import type { TrackingFrame } from '../tracking-frame';
 import { createShadowBand } from './wrist-surfaces';
@@ -14,6 +15,7 @@ interface ContactShadowProps {
 
 export function ContactShadow({ tracking, footprint }: ContactShadowProps) {
   const { geometry, material } = useMemo(() => createShadowBand(), []);
+  const toRig = useMemo(() => new THREE.Matrix4(), []);
   useEffect(() => () => { geometry.dispose(); material.dispose(); }, [geometry, material]);
 
   useFrame(() => {
@@ -24,9 +26,11 @@ export function ContactShadow({ tracking, footprint }: ContactShadowProps) {
     u.uCentre.value = size.centre;
     u.uStrap.value = size.strap;
     u.uCase.value = size.case;
-    u.uW.value = Math.max(size.strap, size.case) + 0.6;
-    u.uStrength.value = useTryOnStore.getState().watch.shadow;
-  });
+    u.uW.value = Math.max(size.strap, size.case) + 1;
+    const { watch, view } = useTryOnStore.getState();
+    u.uStrength.value = watch.shadow;
+    u.uLight.value.set(...tracking.light.direction(view.mirror)).transformDirection(toRig.copy(tracking.rigMatrix).invert());
+  }, -1);
 
   return <mesh geometry={geometry} material={material} renderOrder={1} frustumCulled={false} />;
 }

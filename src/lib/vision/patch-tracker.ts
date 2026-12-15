@@ -1,4 +1,4 @@
-import { LEVELS, type GrayLevel } from './frame-sampler';
+import { bilinear, LEVELS, type GrayLevel } from './frame-sampler';
 
 /** x' = c + t + [a −b; b a]·(x − c): a 2D shift, rotation and zoom about `c`, in low-res pixels. */
 export interface Warp {
@@ -38,17 +38,6 @@ const INSIDE = 0.7;
 const atX = new Float64Array(SAMPLES);
 const atY = new Float64Array(SAMPLES);
 const diff = new Float32Array(SAMPLES);
-
-function bilinear(img: GrayLevel, x: number, y: number) {
-  const x0 = Math.floor(x);
-  const y0 = Math.floor(y);
-  if (x0 < 0 || y0 < 0 || x0 + 1 >= img.w || y0 + 1 >= img.h) return NaN;
-  const fx = x - x0;
-  const fy = y - y0;
-  const i = y0 * img.w + x0;
-  const d = img.data;
-  return (d[i] * (1 - fx) + d[i + 1] * fx) * (1 - fy) + (d[i + img.w] * (1 - fx) + d[i + img.w + 1] * fx) * fy;
-}
 
 /** Level l averages 2^l pixels, so its sample centres sit half a block in. */
 const toLevel = (v: number, l: number) => (v + 0.5) / (1 << l) - 0.5;

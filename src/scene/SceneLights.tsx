@@ -14,11 +14,11 @@ export function SceneLights({ tracking }: { tracking: TrackingFrame }) {
   useFrame(() => {
     if (!hemi.current || !key.current) return;
     const k = tracking.lightK;
-    hemi.current.intensity = 0.9 * k;
-    key.current.intensity = 1.3 * k;
+    hemi.current.intensity = 0.35 * k;
+    key.current.intensity = 1.1 * k;
     const { watch, view } = useTryOnStore.getState();
     if (watch.autoLight) key.current.position.set(...tracking.light.direction(view.mirror));
-  });
+  }, -1);
 
   return (
     <>

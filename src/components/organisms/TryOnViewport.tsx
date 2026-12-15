@@ -7,6 +7,7 @@ import { useFitSize } from '@/hooks/use-fit-size';
 import { useIsWide } from '@/hooks/use-media-query';
 import { cn } from '@/lib/utils';
 import { useTryOnStore } from '@/store/tryon-store';
+import { HostActions } from './HostActions';
 import { StartOverlay } from './StartOverlay';
 import { TrackingHud } from './TrackingHud';
 import { WristPrompt } from './WristPrompt';
@@ -21,6 +22,7 @@ export function TryOnViewport() {
   const frame = useTryOnStore((s) => s.frame);
   const mode = useTryOnStore((s) => s.mode);
   const status = useTryOnStore((s) => s.status);
+  const hosted = useTryOnStore((s) => s.host !== null);
   const debug = useTryOnStore((s) => s.view.debug);
   const wide = useIsWide();
   const size = useFitSize(container, frame.width, frame.height, wide ? 'contain' : 'cover');
@@ -40,7 +42,8 @@ export function TryOnViewport() {
         )}
       </div>
 
-      {mode && (
+      <HostActions />
+      {mode && !hosted && (
         <div className={cn('absolute top-[calc(env(safe-area-inset-top)+0.75rem)] left-3', !debug && 'max-lg:hidden')}>
           <TrackingHud />
         </div>

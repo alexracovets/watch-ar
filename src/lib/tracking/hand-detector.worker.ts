@@ -9,7 +9,7 @@ const reply = (message: DetectorReply) => postMessage(message);
 
 addEventListener('message', async ({ data }: MessageEvent<DetectorRequest>) => {
   if (data.type === 'frame') {
-    const result = detector!.detect(data.image, data.color, data.time, data.searching);
+    const result = detector!.detect(data.image, data.color, data.time, data.searching, data.wrist);
     data.image.close();
     // only what is used: the library's own result object also carries fields that are costly to copy
     const { landmarks, worldLandmarks, handedness } = result;

@@ -4,6 +4,7 @@ import { orientMatrix } from './model-loader';
 
 type LitMaterial = THREE.Material & {
   color?: THREE.Color;
+  map?: THREE.Texture | null;
   envMap?: THREE.Texture | null;
   envMapIntensity?: number;
 };
@@ -67,12 +68,15 @@ export class WatchRig {
       if (!(o instanceof THREE.Mesh)) return;
       // the fit works in rig axes, so the model's own transforms are baked into the vertices
       const geometry = bakeTransform(o.geometry, orient.clone().multiply(o.matrixWorld));
+      if (def.glass.includes(o.name)) domeNormals(geometry);
       // own material copies, so tinting one watch never affects another
-      const material = (o.material as LitMaterial).clone() as LitMaterial;
+      const glass = def.glass.includes(o.name);
+      const material = glass ? createGlass() : ((o.material as LitMaterial).clone() as LitMaterial);
       material.envMap = envMap;
       this.bendToWrist(material);
       const mesh = new THREE.Mesh(geometry, material);
       mesh.frustumCulled = false;
+      if (glass) mesh.renderOrder = 2; // over the dial, and over the shadow on the skin
       this.group.add(mesh);
       this.geometries.push(geometry);
       this.mats.push(material);
@@ -118,7 +122,11 @@ export class WatchRig {
 
   setStrapColor(color: string) {
     const c = new THREE.Color(color);
-    for (const { mat, base } of this.strapMats) mat.color!.copy(base).multiply(c);
+    // a textured strap has a colour of its own, which is tinted; a plain one takes the new one as it is
+    for (const { mat, base } of this.strapMats) {
+      if (mat.map) mat.color!.copy(base).multiply(c);
+      else mat.color!.copy(c);
+    }
   }
 
   setShine(v: number) {
@@ -148,6 +156,41 @@ export class WatchRig {
     for (const m of this.mats) m.dispose();
     for (const g of this.geometries) g.dispose();
   }
+}
+
+/** how far a crystal's surface leans outward at its rim, radians */
+const DOME = 0.14;
+
+/** Shade a flat crystal as if it were slightly domed, so that a reflection never covers all of it at once. */
+function domeNormals(geometry: THREE.BufferGeometry) {
+  geometry.computeBoundingSphere();
+  const { center, radius } = geometry.boundingSphere!;
+  const position = geometry.getAttribute('position');
+  const normal = geometry.getAttribute('normal');
+  const n = new THREE.Vector3();
+  for (let i = 0; i < normal.count; i++) {
+    n.fromBufferAttribute(normal, i);
+    n.x += (DOME * (position.getX(i) - center.x)) / radius;
+    n.y += (DOME * (position.getY(i) - center.y)) / radius;
+    n.normalize();
+    normal.setXYZ(i, n.x, n.y, n.z);
+  }
+}
+
+/** Clear crystal: nothing but its reflections, added to what lies beneath. */
+function createGlass(): LitMaterial {
+  return new THREE.MeshStandardMaterial({
+    color: 0x000000,
+    roughness: 0.04,
+    metalness: 0,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.CustomBlending,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
 }
 
 /** Copy of a geometry with `matrix` applied; quantised attributes become floats first. */

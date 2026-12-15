@@ -19,6 +19,17 @@ export interface TrackedHand {
   wlm: Point3[];
   /** true when this is the user's real right hand */
   realRight: boolean;
+  /** 0..1: how sure the detector is of its left/right label, which shows how well it sees the hand */
+  score: number;
   /** this frame's label says otherwise: the landmarks are then fitted to a mirrored hand, and wrong */
   mislabelled: boolean;
+}
+
+/** Where the wrist is in the frame, in its pixels. */
+export interface WristSpot {
+  x: number;
+  y: number;
+  /** direction of the forearm toward the fingers, radians */
+  angle: number;
+  halfWidth: number;
 }

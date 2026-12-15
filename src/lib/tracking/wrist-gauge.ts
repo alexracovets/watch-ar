@@ -1,7 +1,7 @@
-import { clamp } from '@/lib/math/scalar';
+import { angleDiff, clamp } from '@/lib/math/scalar';
 
 /** weight of the default width and of the default thickness ratio, in good frames */
-const PRIOR_WIDTH = 6;
+const PRIOR_WIDTH = 3;
 const PRIOR_RATIO = 20;
 /** metres; outside this range it is a shadow or a sleeve, not a wrist (palms are a fixed size here) */
 const MIN_HALF_WIDTH = 0.025;
@@ -51,7 +51,7 @@ export class WristGauge {
 
   /** 0..1: how settled the measurement is */
   get confidence() {
-    return clamp(this.weight / 20, 0, 1);
+    return clamp(this.weight / 10, 0, 1);
   }
 
   /** @param width measured half-width in metres, @param turn rotation about the arm (radians) */
@@ -71,6 +71,13 @@ export class WristGauge {
   visibleHalfWidth(turn: number) {
     const { a, b } = this.size;
     return Math.hypot(a * Math.cos(turn), b * Math.sin(turn));
+  }
+
+  /** how far the arm has turned from `turn` when its skin went round by `roll`, as if it were round */
+  turnedBy(turn: number, roll: number) {
+    const { a, b } = this.size;
+    const seen = Math.atan2(b * Math.sin(turn), a * Math.cos(turn)) + roll;
+    return angleDiff(Math.atan2(a * Math.sin(seen), b * Math.cos(seen)), turn);
   }
 
   /** semi-axes in metres */

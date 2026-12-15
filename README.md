@@ -19,6 +19,20 @@ To host under a sub-path (e.g. GitHub Pages), build with `NEXT_PUBLIC_BASE_PATH=
 
 URL shortcuts for a scripted demo: `?demo&watch=1&turn=180&debug` (`watch=off` hides the watch).
 
+## In a shop
+
+```html
+<script src="https://YOUR-WATCHAR/embed.js" async></script>
+<button data-watchar="diver" data-watchar-buy="Add to bag">Try it on</button>
+```
+
+The button opens the app over the page, with the product chosen by its `id` in the catalogue.
+`data-watchar-camera` starts the camera at once. From a script: `WatchAR.open({ product, buy, camera, onEvent })`,
+`WatchAR.select(product)`, `WatchAR.close()`. What the visitor does reaches the page as `watchar` events on
+`window` (`event.detail.type`: `ready`, `product`, `try-on`, `on-wrist`, `photo`, `buy`, `close`), for the bag and
+for analytics; pictures are never sent. A plain link works too: `?product=diver&mode=ar`. The shop's
+page has to be served over HTTPS for the camera.
+
 ## Architecture
 
 ```
@@ -37,9 +51,9 @@ src/
   config/                 control definitions the UI is generated from
   lib/                    framework-free logic
     tracking/             the wrist: hand selection, pose, size, and the tracker that fuses it all
-    vision/               pixels only: frame sampling, patch motion, arm edges, light estimate
+    vision/               pixels only: frame sampling, patch motion, skin rotation, arm edges, light estimate
     watches/              catalogue, GLB loading, strap/case fit, thumbnails
-    media/                frame source (webcam stream or demo hand)
+    media/                frame source (webcam stream or demo hand) and the queue of its frames
     demo/                 synthetic hand
 ```
 
@@ -65,12 +79,15 @@ The per-frame path never goes through React state:
 The canvas renders on demand: `FrameClock` asks for one render per video frame (and after a settings
 change), not per screen refresh.
 
-1. `TrackingDriver` (`useFrame`, priority −1) reads settings with `useTryOnStore.getState()`,
+1. `TrackingDriver` (`useFrame`, priority −2) reads settings with `useTryOnStore.getState()`,
    takes the next video frame, updates the `WristTracker` and writes the rig transform into a
    shared `TrackingFrame` object.
 2. `WristRig`, `WatchModel`, `ArmOccluder`, `ContactShadow` and `SceneLights` read that object in
-   their own `useFrame` and update three.js objects directly.
-3. HUD stats (fps, tracked hand) are pushed to the store at most twice a second or on change.
+   their own `useFrame` (−1) and update three.js objects directly.
+3. `WatchOverlay` (0) draws all of that into a picture of its own, around the wrist only (`WatchLayer`), and
+   lays it over the video: as soft and grainy as the video, smeared when the arm moves fast, and faded as a
+   whole.
+4. HUD stats (fps, tracked hand) are pushed to the store at most twice a second or on change.
 
 The picture plane of the camera (z = 0) is the video frame in pixels (`FrameCamera`, `manual`), so the
 3D overlay lines up with the video regardless of the canvas' CSS size; the camera stands one focal
@@ -85,17 +102,21 @@ length away, which gives a wrist held close the perspective it has in life.
 - **Absolute measurements**: MediaPipe hand landmarks, and the two edges of the forearm
   (`arm-edges`), which give its centre line, direction (also with a bent wrist) and width.
 
-Motion carries the pose, measurements correct it. When the hand is lost, the watch stays only as long
-as the skin looks as it did when the hand was last seen (`ArmMotion.reanchor`): the arm may come
-nearer or move, but once it turns, nothing tells by how much, so the watch fades out rather than show
-the wrong side. The next look at the hand then starts afresh.
+Motion carries the pose, measurements correct it. Rotation about the arm is also seen in the skin
+(`SkinRoll`): hairs and veins travel across the arm while its outline stays. When the hand is lost, the
+watch stays as long as the skin looks as it did when the hand was last seen (`ArmMotion.reanchor`), or
+as its rotation can be followed that way. In a fast turn the skin is blurred and nothing tells how far
+the arm went, so the watch disappears at once rather than show the wrong side. The next look at the hand
+then starts afresh.
 
-`HandDetector` helps MediaPipe where it is weak: a dark frame is brightened (`shadow-lift`), and
-while no wrist is followed, every other frame is searched in a zoomed-out copy, which finds hands
-too close to fit the picture. The image on screen is untouched. It runs in a worker (`DetectorClient`) and
-may answer some frames late: the picture never waits, the image motion carries the pose meanwhile and
-moves the late answer to where the arm is now. Rotation about the arm comes from the landmarks only, so it is frozen while the hand is out of
-frame. With **Landmarks** on, the label at the wrist shows the current basis: `hand`, `image` or
+`HandDetector` helps MediaPipe where it is weak: a dark frame is brightened (`shadow-lift`). When the
+hand is lost, the frame is also searched with the wrist painted over (`WristEraser`): a watch that is worn
+already cuts the hand off, and a fist behind one is often not seen at all. Then comes a zoomed-out copy,
+which finds hands too close to fit the picture. The image on screen is untouched. It runs in a worker (`DetectorClient`) and
+answers one to three frames late. `FrameQueue` holds the picture back by as much, 90 ms at most, so the
+watch is drawn on the very frame its pose was measured in: shown at once, it would trail a fast turn by
+some 20°. On a device that needs longer, the image motion carries the late answer to where the arm is
+now. With **Landmarks** on, the label at the wrist shows the current basis: `hand`, `image` or
 `hold`.
 
 ### Test clips
@@ -120,10 +141,21 @@ onto it in the vertex shader, while the case keeps its real size in millimetres.
 measure absolute size, so the circumference in the HUD is an estimate; "I know my wrist size"
 replaces it with the real one.
 
+### Light
+
+`LightEstimator` sets brightness, tint and the side the light comes from. `RoomPanorama` turns the camera
+picture into what the watch reflects: the colours and lamps of the room, plus the soft boxes of a watch
+photographer, which is what makes metal and crystal look real. `ContactShadow` has a dark line where the
+watch touches the skin, and a soft shadow cast away from the light.
+
 ### Adding a watch
+
+`tools/watch-maker` builds five of the models from code, in millimetres (`node tools/watch-maker/build.mjs`);
+`parts.mjs` has cases, bezels, dials, hands, bracelets and straps to make more. For any other model:
 
 Add an entry to `WATCHES` in `src/lib/watches/catalog.ts` and put the GLB in
 `public/models/watches/`. The fit spec says which model axis runs across the wrist, along the
 arm and out of the face, where the band loop's centre is, and its inner half-width/half-height;
 the band loop is then bent onto the measured wrist. `mmPerUnit` sets the real size: the case
-diameter in millimetres divided by its diameter in model units.
+diameter in millimetres divided by its diameter in model units. `glass` names the crystal's meshes, and
+`credit` the author, if the licence asks for it.

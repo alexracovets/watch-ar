@@ -16,7 +16,7 @@ export function WristRig({ tracking, children }: { tracking: TrackingFrame; chil
     g.visible = tracking.tracker.opacity > 0;
     g.matrix.copy(tracking.rigMatrix);
     g.matrixWorldNeedsUpdate = true;
-  });
+  }, -1);
 
   return (
     <group ref={rig} matrixAutoUpdate={false} visible={false}>

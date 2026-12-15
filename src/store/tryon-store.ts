@@ -59,6 +59,10 @@ interface TryOnState {
   /** counts the times a source was opened: a new one may show another person */
   session: number;
   recording: boolean;
+  /** snapshots taken so far */
+  photos: number;
+  /** set when a shop's page shows the app in a frame */
+  host: { buyLabel: string | null } | null;
   /** the hand detector has loaded; the camera picture does not wait for it */
   detectorReady: boolean;
   facing: 'user' | 'environment' | null;
@@ -75,6 +79,9 @@ interface TryOnState {
 
   setWatch: (patch: Partial<WatchSettings>) => void;
   selectWatch: (index: number) => void;
+  /** by its id in the catalogue */
+  selectProduct: (id: string) => void;
+  setHost: (host: TryOnState['host']) => void;
   setTracking: (patch: Partial<TrackingSettings>) => void;
   setView: (patch: Partial<ViewSettings>) => void;
   setTab: (tab: PanelTab) => void;
@@ -96,7 +103,8 @@ interface TryOnState {
   /** does nothing when the size is unchanged, so it can be called for every frame */
   setFrameSize: (width: number, height: number) => void;
   registerCapture: (fn: (() => string) | null) => void;
-  snapshot: () => void;
+  /** to the phone's share sheet, or else to Downloads */
+  snapshot: () => Promise<void>;
 }
 
 const CLIP_MS = 10_000;
@@ -106,6 +114,21 @@ function download(url: string, extension: string) {
   a.href = url;
   a.download = `watchar-${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
   a.click();
+}
+
+/** Offer a picture to the phone's apps. @returns false where that is not possible */
+async function share(url: string) {
+  // computers can share too, but there a file is what one expects
+  if (!matchMedia('(pointer: coarse)').matches || !navigator.canShare) return false;
+  const picture = await (await fetch(url)).blob();
+  const files = [new File([picture], 'watch-try-on.png', { type: picture.type })];
+  if (!navigator.canShare({ files })) return false;
+  try {
+    await navigator.share({ files });
+    return true;
+  } catch (err) {
+    return err instanceof DOMException && err.name === 'AbortError'; // changed their mind
+  }
 }
 
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -133,6 +156,8 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
   mode: null,
   session: 0,
   recording: false,
+  photos: 0,
+  host: null,
   detectorReady: false,
   facing: null,
   frame: { width: 1280, height: 720 },
@@ -151,6 +176,9 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
     if (!def) return;
     set((s) => ({ watch: { ...s.watch, index, enabled: true, strapColor: def.strapColor } }));
   },
+
+  selectProduct: (id) => get().selectWatch(WATCHES.findIndex((w) => w.id === id)),
+  setHost: (host) => set({ host }),
 
   setTracking: (patch) => {
     set((s) => ({ tracking: { ...s.tracking, ...patch } }));
@@ -266,10 +294,13 @@ export const useTryOnStore = create<TryOnState>()((set, get) => ({
 
   registerCapture: (capture) => set({ capture }),
 
-  snapshot: () => {
+  snapshot: async () => {
     const { capture, showStatus } = get();
     if (!capture) return;
-    download(capture(), 'png');
+    const url = capture();
+    set((s) => ({ photos: s.photos + 1 }));
+    if (await share(url)) return;
+    download(url, 'png');
     showStatus('Snapshot saved to Downloads', 2000);
   },
 }));

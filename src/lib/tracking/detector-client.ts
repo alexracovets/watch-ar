@@ -1,13 +1,13 @@
 import { assetUrl } from '@/lib/asset-url';
 import { HandDetector } from './hand-detector';
-import type { HandResult } from './types';
+import type { HandResult, WristSpot } from './types';
 
 type Color = [number, number, number];
 
 export type DetectorRequest =
   | { type: 'start'; confidence: number; assets: string }
   | { type: 'confidence'; confidence: number }
-  | { type: 'frame'; image: ImageBitmap; color: Color; time: number; searching: boolean };
+  | { type: 'frame'; image: ImageBitmap; color: Color; time: number; searching: boolean; wrist: WristSpot | null };
 
 export type DetectorReply = { type: 'ready' } | { type: 'failed'; reason: string } | { type: 'result'; result: HandResult };
 
@@ -47,16 +47,16 @@ export class DetectorClient {
   }
 
   /** Start on this frame, unless an earlier one is still being worked on. @returns whether it was taken */
-  submit(frame: HTMLCanvasElement, color: Color, time: number, searching: boolean) {
+  submit(frame: HTMLCanvasElement, color: Color, time: number, searching: boolean, wrist: WristSpot | null) {
     const { backend } = this;
     if (backend instanceof HandDetector) {
-      this.answer = backend.detect(frame, color, time, searching);
+      this.answer = backend.detect(frame, color, time, searching, wrist);
       return true;
     }
     if (this.busy) return false;
     this.busy = true;
     createImageBitmap(frame).then(
-      (image) => backend.postMessage({ type: 'frame', image, color, time, searching } satisfies DetectorRequest, [image]),
+      (image) => backend.postMessage({ type: 'frame', image, color, time, searching, wrist } satisfies DetectorRequest, [image]),
       () => (this.busy = false), // the frame went away, e.g. the camera was switched
     );
     return true;

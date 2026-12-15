@@ -7,9 +7,14 @@ import type { WristState } from './wrist-pose';
 /** correlation above which a patch counts as found again: since the last frame, since the keyframe */
 const FOLLOW_OK = 0.6;
 const ANCHOR_OK = 0.75;
+/** one smooth stretch of skin looks like another: a leap this far, in hand lengths, takes a better match */
+const FAR = 0.4;
+const FAR_OK = 0.85;
 /** the arm cannot get nearer or farther by more than this between two frames */
 const MAX_ZOOM = 1.33;
 const KEYFRAME_MS = 400;
+/** bend of the wrist, radians, at which the hand moves by itself and no longer tells about the arm */
+const BENT = 0.45;
 /** a keyframe seen from this much nearer or farther is too coarse to compare with */
 const RENEW_ZOOM = 1.3;
 /** RGB distance between the followed arm and the keyframe's arm that means "not the arm any more" */
@@ -37,19 +42,22 @@ export class ArmMotion {
    * The pose carried along with the arm from an earlier frame to this one; null if the arm was not
    * found again.
    */
-  follow(earlier: GrayLevel[] | null, frame: FrameSampler, state: WristState, halfWidth: number): WristState | null {
+  follow(earlier: GrayLevel[] | null, frame: FrameSampler, state: WristState, halfWidth: number, bend = 0): WristState | null {
     if (!earlier) return null;
-    const { warp, score } = new Patch(earlier, armRegion(frame, state, halfWidth)).align(frame.gray);
+    const { warp, score } = new Patch(earlier, armRegion(frame, state, halfWidth, bend)).align(frame.gray);
     const zoom = warpZoom(warp);
-    if (score < FOLLOW_OK || zoom < 1 / MAX_ZOOM || zoom > MAX_ZOOM) return null;
-    return warped(state, warp, frame.scale);
+    const moved = warped(state, warp, frame.scale);
+    const shift = Math.hypot(moved.x - state.x, moved.y - state.y) / (HAND_LENGTH * state.pxPerMeter);
+    const wanted = FOLLOW_OK + (FAR_OK - FOLLOW_OK) * Math.min(1, shift / FAR);
+    if (score < wanted || zoom < 1 / MAX_ZOOM || zoom > MAX_ZOOM) return null;
+    return moved;
   }
 
   /**
-   * The pose according to the keyframe, and how alike the skin looks (−1..1); null if the arm was not
+   * The pose according to the keyframe, how alike the skin looks (−1..1) and how the arm was turned; null if the arm was not
    * found again.
    */
-  reanchor(frame: FrameSampler, state: WristState): { state: WristState; likeness: number } | null {
+  reanchor(frame: FrameSampler, state: WristState): { state: WristState; likeness: number; turn: number } | null {
     const key = this.keyframe;
     if (!key) return null;
     const zoom = state.pxPerMeter / key.state.pxPerMeter;
@@ -66,7 +74,22 @@ export class ArmMotion {
     return {
       state: { ...warped(key.state, warp, frame.scale), turn: state.turn, pitch: state.pitch },
       likeness: key.patch.likeness(frame.gray, warp),
+      turn: key.state.turn,
     };
+  }
+
+  /**
+   * A pose that came from the keyframe turned out to be a little different: remember it like that, or the
+   * correction would be undone in the next frame.
+   */
+  amend(from: WristState, to: WristState) {
+    const key = this.keyframe?.state;
+    if (!key) return;
+    const { x, y } = key;
+    const turned = key.angle - from.angle;
+    const zoom = key.pxPerMeter / from.pxPerMeter;
+    const [dx, dy] = apply({ a: zoom * Math.cos(turned), b: zoom * Math.sin(turned), tx: 0, ty: 0 }, to.x - from.x, to.y - from.y);
+    Object.assign(key, { x: x + dx, y: y + dy, angle: key.angle + to.angle - from.angle, pxPerMeter: (key.pxPerMeter * to.pxPerMeter) / from.pxPerMeter });
   }
 
   /** Is there still an arm under the pose, going by its colour? */
@@ -82,14 +105,14 @@ export class ArmMotion {
    * only replaced when the arm has come much nearer, and passes its colour on, or a slow slide onto
    * the background would go unnoticed
    */
-  remember(frame: FrameSampler, state: WristState, halfWidth: number, time: number, handSeen: boolean) {
+  remember(frame: FrameSampler, state: WristState, halfWidth: number, time: number, handSeen: boolean, bend = 0) {
     const key = this.keyframe;
     if (key && time - key.time < KEYFRAME_MS) return;
     if (key && !handSeen && Math.abs(Math.log(state.pxPerMeter / key.state.pxPerMeter)) < Math.log(RENEW_ZOOM)) return;
     const color = key && !handSeen ? key.color : armColor(frame, state);
     if (!color) return;
     this.keyframe = {
-      patch: new Patch(frame.gray, armRegion(frame, state, halfWidth)),
+      patch: new Patch(frame.gray, armRegion(frame, state, halfWidth, bend)),
       state: { ...state },
       color,
       time,
@@ -106,8 +129,8 @@ export function motionBetween(from: WristState, to: WristState): Similarity {
   return { ...linear, tx: to.x - x, ty: to.y - y };
 }
 
-/** the part of the image that is followed: the forearm and the back of the hand */
-function armRegion({ scale }: FrameSampler, state: WristState, halfWidth: number) {
+/** the part of the image that is followed: the forearm, and the hand as far as it goes along with it */
+function armRegion({ scale }: FrameSampler, state: WristState, halfWidth: number, bend: number) {
   const hand = HAND_LENGTH * state.pxPerMeter * scale;
   return {
     x: state.x * scale,
@@ -115,7 +138,7 @@ function armRegion({ scale }: FrameSampler, state: WristState, halfWidth: number
     ux: Math.cos(state.angle),
     uy: Math.sin(state.angle),
     back: -hand,
-    front: 0.6 * hand,
+    front: 0.6 * hand * Math.exp(-((bend / BENT) ** 2)),
     halfWidth: 1.05 * halfWidth * state.pxPerMeter * scale,
   };
 }

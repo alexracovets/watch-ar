@@ -1,27 +1,23 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { CameraIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useWatchThumbnail } from '@/hooks/use-watch-thumbnail';
 import { WATCHES } from '@/lib/watches/catalog';
 import { useTryOnStore } from '@/store/tryon-store';
 import { WatchCarousel } from './WatchCarousel';
 
-/** First screen: the chosen watch, and the button that puts it on. */
+const WatchViewer = dynamic(() => import('@/scene/WatchViewer'), { ssr: false });
+
+/** First screen: the chosen watch in 3D, and the button that puts it on. */
 export function StartOverlay() {
-  const thumbnail = useWatchThumbnail(WATCHES[useTryOnStore((s) => s.watch.index)]);
+  const def = WATCHES[useTryOnStore((s) => s.watch.index)];
+  const strapColor = useTryOnStore((s) => s.watch.strapColor);
   const { startCamera, startDemo } = useTryOnStore.getState();
   return (
     <div className="absolute inset-0 z-10 grid grid-rows-[1fr_auto] justify-items-center bg-radial-[at_50%_35%] from-neutral-700 to-neutral-950 pt-[env(safe-area-inset-top)] pb-[calc(env(safe-area-inset-bottom)+1.5rem)] text-white">
-      <div className="grid min-h-0 w-full place-items-center p-8">
-        {thumbnail && (
-          // eslint-disable-next-line @next/next/no-img-element -- runtime-rendered data URL
-          <img
-            src={thumbnail}
-            alt=""
-            className="max-h-full w-full max-w-80 animate-in object-contain drop-shadow-2xl duration-500 fade-in zoom-in-95"
-          />
-        )}
+      <div className="relative size-full min-h-0 cursor-grab touch-none active:cursor-grabbing">
+        <WatchViewer def={def} strapColor={strapColor} />
       </div>
       <div className="grid w-full justify-items-center gap-5">
         <div className="w-full">

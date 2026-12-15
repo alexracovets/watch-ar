@@ -10,14 +10,12 @@ const ARM_GIRTH_GLSL = /* glsl */ `
   float armGirth(float y) { return min(1.0 + uTaper * max(-y, 0.0), ${MAX_GIRTH.toFixed(1)}); }`;
 
 /** Grid in [0,1]² used as the parametric (angle, length) domain of the wrist surfaces. */
-function gridGeometry(segs: number, rows: number, withUv: boolean) {
+function gridGeometry(segs: number, rows: number) {
   const pos: number[] = [];
-  const uv: number[] = [];
   const idx: number[] = [];
   for (let j = 0; j <= rows; j++) {
     for (let i = 0; i <= segs; i++) {
       pos.push(i / segs, j / rows, 0);
-      uv.push(i / segs, j / rows);
     }
   }
   for (let j = 0; j < rows; j++) {
@@ -28,7 +26,6 @@ function gridGeometry(segs: number, rows: number, withUv: boolean) {
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  if (withUv) g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   g.setIndex(idx);
   return g;
 }
@@ -51,47 +48,75 @@ export function createOccluder() {
     colorWrite: false,
     side: THREE.DoubleSide,
   });
-  return { geometry: gridGeometry(96, 24, false), material };
+  return { geometry: gridGeometry(96, 24), material };
 }
 
-/** Soft contact shadow on the skin: a ring along the strap edges, wider around the case. */
+/** how high the light-blocking edges stand over the skin, in rig units: strap and case */
+const STRAP_HEIGHT = 0.07;
+const CASE_HEIGHT = 0.22;
+
+/**
+ * The watch's shadow on the skin, in two parts: a dark line where it touches, the same all around, and
+ * a soft shadow cast away from the light, longer under the case, which stands higher than the strap.
+ */
 export function createShadowBand() {
   const material = new THREE.ShaderMaterial({
-    uniforms: { uB: { value: 1 }, uTaper: { value: 0 }, uCentre: { value: 0 }, uW: { value: 1 }, uStrap: { value: 0.6 }, uCase: { value: 1.2 }, uStrength: { value: 0.45 } },
+    uniforms: {
+      uB: { value: 1 },
+      uTaper: { value: 0 },
+      uCentre: { value: 0 },
+      uW: { value: 1 },
+      uStrap: { value: 0.6 },
+      uCase: { value: 1.2 },
+      uStrength: { value: 0.45 },
+      /** direction to the light, in rig axes */
+      uLight: { value: new THREE.Vector3(0, 0, 1) },
+    },
     vertexShader: /* glsl */ `
       ${ARM_GIRTH_GLSL}
       uniform float uB, uCentre, uW;
-      varying vec2 vUv;
+      varying vec3 vSkin;
+      varying vec3 vNormal;
       varying float vFacing;
-      varying vec2 vSide;
       void main() {
-        vUv = uv;
         float th = position.x * 6.2831853;
         float y = (position.y - 0.5) * uW;
         float k = armGirth(uCentre + y) * 1.002;
         vec3 p = vec3(k * sin(th), y, uB * k * cos(th));
-        vSide = vec2(sin(th), cos(th));
-        vec3 n = normalize(vec3(uB * sin(th), 0.0, cos(th)));
-        vFacing = normalize(normalMatrix * n).z; // the rig is scaled to pixels
+        vSkin = p;
+        vNormal = normalize(vec3(uB * sin(th), 0.0, cos(th)));
+        vFacing = normalize(normalMatrix * vNormal).z; // the rig is scaled to pixels
         gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
       }`,
     fragmentShader: /* glsl */ `
-      uniform float uW, uStrap, uCase, uStrength;
-      varying vec2 vUv;
+      uniform float uStrap, uCase, uStrength;
+      uniform vec3 uLight;
+      varying vec3 vSkin;
+      varying vec3 vNormal;
       varying float vFacing;
-      varying vec2 vSide;
+      float strap(vec2 p) { return abs(p.y) - uStrap * 0.5; }
+      float face(vec2 p) { return vSkin.z > 0.0 ? length(p) - uCase * 0.5 : 1e3; }
       void main() {
-        float y = abs(vUv.y - 0.5) * uW;
-        float r = uCase * 0.5;
-        float round = vSide.y > 0.0 ? sqrt(max(r * r - vSide.x * vSide.x, 0.0)) : 0.0;
-        float e = max(uStrap * 0.5, round);
-        float sh = 1.0 - smoothstep(e, e + 0.22, y);
-        gl_FragColor = vec4(0.0, 0.0, 0.0, sh * uStrength * smoothstep(0.0, 0.3, vFacing));
+        float touch = min(strap(vSkin.xy), face(vSkin.xy) + 0.03);
+        float contact = 1.0 - smoothstep(0.0, 0.09, touch);
+
+        // where the light that should fall here comes past the watch
+        vec3 n = normalize(vNormal);
+        float height = max(dot(uLight, n), 0.35);
+        vec2 slant = (uLight - n * dot(uLight, n)).xy / height;
+        float soft = max(
+          1.0 - smoothstep(-0.06, 0.12, strap(vSkin.xy + slant * ${STRAP_HEIGHT.toFixed(2)})),
+          1.0 - smoothstep(-0.10, 0.24, face(vSkin.xy + slant * ${CASE_HEIGHT.toFixed(2)}))
+        );
+        float lit = smoothstep(-0.2, 0.3, dot(uLight, n)); // no light, no shadow
+        float alpha = 1.0 - (1.0 - 0.9 * contact) * (1.0 - 0.75 * soft * lit);
+        alpha *= mix(0.45, 1.0, smoothstep(-0.35, -0.05, touch)); // openings in a wide band let light in
+        // light that went through the skin makes its shadows reddish
+        gl_FragColor = vec4(0.05, 0.015, 0.01, alpha * uStrength * smoothstep(0.0, 0.3, vFacing));
       }`,
     transparent: true,
     side: THREE.DoubleSide, // the grid winds inward; vFacing hides the far half
     depthWrite: false,
-    toneMapped: false,
   });
-  return { geometry: gridGeometry(128, 1, true), material };
+  return { geometry: gridGeometry(128, 1), material };
 }

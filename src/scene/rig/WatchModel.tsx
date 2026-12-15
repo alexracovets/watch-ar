@@ -9,7 +9,7 @@ import { WatchRig } from '@/lib/watches/watch-rig';
 import { useTryOnStore } from '@/store/tryon-store';
 import type { TrackingFrame } from '../tracking-frame';
 import { ContactShadow } from './ContactShadow';
-import { useRoomEnvMap } from './use-env-map';
+import { useRoomReflections } from './use-room-reflections';
 import { armGirth } from './wrist-surfaces';
 
 const deg = THREE.MathUtils.degToRad;
@@ -18,7 +18,7 @@ const NO_TINT: [number, number, number] = [1, 1, 1];
 /** The selected watch (suspends while its GLB loads) and its contact shadow, placed on the wrist. */
 export function WatchModel({ def, tracking }: { def: WatchDef; tracking: TrackingFrame }) {
   const source = use(loadWatchModel(def));
-  const envMap = useRoomEnvMap();
+  const envMap = useRoomReflections();
   const watch = useMemo(() => new WatchRig(def, source, envMap), [def, source, envMap]);
   useEffect(() => () => watch.dispose(), [watch]);
   // Build the programs and upload the textures now: the wrist is found later, and the picture would
@@ -26,8 +26,8 @@ export function WatchModel({ def, tracking }: { def: WatchDef; tracking: Trackin
   const { gl, scene, camera } = useThree();
   useEffect(() => {
     watch.textures.forEach((texture) => gl.initTexture(texture));
-    void gl.compileAsync(scene, camera);
-  }, [watch, gl, scene, camera]);
+    void tracking.layer.compile(gl, scene, camera);
+  }, [watch, gl, scene, camera, tracking]);
 
   const shine = useTryOnStore((s) => s.watch.shine);
   const strapColor = useTryOnStore((s) => s.watch.strapColor);
@@ -54,7 +54,7 @@ export function WatchModel({ def, tracking }: { def: WatchDef; tracking: Trackin
     });
     watch.setEnvIntensity(tracking.lightK);
     watch.setTint(w.autoLight ? tracking.light.tint : NO_TINT);
-  });
+  }, -1);
 
   return (
     <group ref={placement}>

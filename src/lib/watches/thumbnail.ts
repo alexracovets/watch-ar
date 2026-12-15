@@ -37,7 +37,8 @@ async function render(def: WatchDef) {
   const size = box.getSize(new THREE.Vector3());
   const R = Math.max(size.x, size.y) * 0.58;
   const cam = new THREE.OrthographicCamera(-R, R, R, -R, -100 * R, 100 * R);
-  // look at the face (rig +Z) with the arm (rig +Y) pointing up
+  // look at the face (rig +Z) with 12 o'clock (rig −X) up
+  cam.up.set(-1, 0, 0);
   cam.position.set(c.x, c.y, c.z + R * 4);
   cam.lookAt(c);
   renderer.render(scene, cam);
