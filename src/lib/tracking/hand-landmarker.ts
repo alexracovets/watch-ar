@@ -21,8 +21,13 @@ export async function createHandLandmarker(minConfidence: number, assets: string
   }
 }
 
+/**
+ * Finding a hand anew is what the model is bad at, in the dark or with a fist, so it should rather hold on
+ * to the one it has: following takes much less confidence than finding. The tracker sorts out what is
+ * wrong (see HandSelector and TurnFilter).
+ */
 export const confidenceOptions = (c: number) => ({
-  minHandDetectionConfidence: c,
-  minHandPresenceConfidence: c,
-  minTrackingConfidence: c,
+  minHandDetectionConfidence: 0.6 * c,
+  minHandPresenceConfidence: 0.4 * c,
+  minTrackingConfidence: 0.4 * c,
 });

@@ -1,13 +1,31 @@
-/** Line drawing of a hand wearing a watch. */
+import { useId } from 'react';
+
+/**
+ * A left hand from the back, wearing a watch: a solid silhouette with the watch cut out of it. The arm
+ * runs off the bottom edge, so it is meant for a round frame that clips it.
+ */
 export function WristIcon({ className }: { className?: string }) {
+  const cut = useId();
   return (
-    <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden>
-      <path d="M4 50 17 37M16 60l11-13" />
-      <circle cx="22" cy="42" r="6.5" />
-      <path d="M22 39v3l2 1.5M16.5 37l-2-2.500M27 47.500l2 2.500" />
-      <path d="M24 34c3-6 7-10 13-11l19-5c3-.6 4 2.500 1.500 3.500L45 26" />
-      <path d="M45 26l13-1.500c3-.2 3.300 3 .6 3.600L46 31M46 31l11.500 1c2.700.4 2.300 3.500-.4 3.500L44 36M44 36l8 2.500c2.300.9 1.400 3.600-1 3.100L38 39" />
-      <path d="M38 39c-1 4-4 6.500-9 7M34 27c1.500-4 4-7 8-9" />
+    <svg viewBox="0 0 96 96" className={className} aria-hidden>
+      <mask id={cut}>
+        <rect width="96" height="96" fill="white" />
+        {/* a little air on either side of the strap and around the case */}
+        <path d="M20 63.500h56v17H20z" fill="black" />
+        <circle cx="47" cy="72" r="13.300" fill="black" />
+      </mask>
+      <g mask={`url(#${cut})`} fill="currentColor" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+        <path
+          d="M34 96V70c0-4-.800-6.500-2-9-1-2.200-1.500-4.500-1.500-7.500V43h32.200v10.500c0 3-.400 5.300-1.400 7.500-1.200 2.500-1.800 5-1.800 9v26z"
+          stroke="none"
+        />
+        <path d="M34 43V25M42.300 42V17M50.800 42v-23.500M59.200 43V27" strokeWidth="7" fill="none" />
+        <path d="M60 55.500c5-1.800 8-5.200 10-9.800 1-2.300 2.200-4 4-5.400" strokeWidth="7.400" fill="none" />
+      </g>
+      <path d="M32.500 66h29v12h-29z" fill="currentColor" />
+      <circle cx="47" cy="72" r="11" fill="currentColor" />
+      <circle cx="47" cy="72" r="8.200" className="fill-neutral-900" />
+      <path d="M47 67v5l3.400 2.200" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }

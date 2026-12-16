@@ -5,7 +5,7 @@ import { WristIcon } from '@/components/atoms/WristIcon';
 import { useTryOnStore } from '@/store/tryon-store';
 
 /** how long the wrist may be missing before the user is asked for it */
-const ASK_AFTER_MS = 700;
+const ASK_AFTER_MS = 1200;
 /** and before being told how to help */
 const HELP_AFTER_MS = 5000;
 
@@ -35,8 +35,8 @@ function Prompt() {
       <p className="max-w-64 text-2xl leading-tight font-medium text-balance drop-shadow-md">
         {stage === 'help' && ready ? 'Show your whole hand for a moment, then move closer' : 'Put your wrist in the picture'}
       </p>
-      <div className="grid size-36 place-items-center rounded-full border-4 border-white">
-        <WristIcon className="size-24" />
+      <div className="size-36 overflow-hidden rounded-full border-4 border-white bg-black/30">
+        <WristIcon className="size-full" />
       </div>
       {!ready && <p className="animate-pulse text-sm text-white/80">Preparing hand tracking…</p>}
     </div>
