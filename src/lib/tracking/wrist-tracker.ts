@@ -131,14 +131,21 @@ const MIN_TRUST = 0.6;
 const MIN_EDGE_QUALITY = 0.35;
 /** the same for a direction nothing else points to: folds and furniture make weaker lines than an arm */
 const MIN_BENT_QUALITY = 0.65;
+/** …but as long as the forearm has not been seen at all, the hand's direction is no better a guess */
+const MIN_FRESH_QUALITY = 0.4;
+const UNMEASURED = 0.3;
 /** how fast an arm may widen toward the elbow: seen from the side, and with the elbow near the camera */
 const TAPERS = [0.04, 0.22];
 /** where else to look for the forearm when the wrist is bent, radians from the expected direction */
-const BENDS = [-0.4, 0.4];
+const BENDS = [-0.2, 0.2, -0.4, 0.4, -0.6, 0.6];
 /** …and when the pose slipped sideways in a fast movement, in half-widths of the arm */
 const SLIPS = [-0.4, 0.4];
 /** the pose is corrected at once, not gently, when it is this far off the edges (share of the half-width) */
 const EDGE_MISS = 0.25;
+/** the hand's wrist point is never farther from the middle of the arm than this, in visible half-widths */
+const MAX_ASIDE = 0.65;
+/** …and this much more per radian that the wrist is bent */
+const MAX_ASIDE_BENT = 0.5;
 
 /**
  * Follows one wrist. Two sources are fused every frame:
@@ -182,6 +189,9 @@ export class WristTracker {
   /** the last pose that did not just rest on the one before, and when that was */
   private known: WristState | null = null;
   private knownAt = 0;
+  /** where the forearm pointed when it was last in plain view, and when that was */
+  private armAngle = 0;
+  private armSeenAt = -Infinity;
   private atEdge = false;
   /** the arm has been seen turning, but how far is not known */
   private turned = false;
@@ -365,6 +375,10 @@ export class WristTracker {
         this.known = { ...this.state };
         this.knownAt = time;
       }
+      if (this.basis !== 'hold' || this.armInView) {
+        this.armAngle = this.state.angle;
+        this.armSeenAt = time;
+      }
     }
     this.updateOpacity(dt);
   }
@@ -457,9 +471,9 @@ export class WristTracker {
       this.turn.start(m.turn);
       this.state = { ...m, pitch: this.pitchFilter.filter(m.pitch, time) };
       // a hand that points elsewhere than the arm did a moment ago has bent, the arm is still the same
-      const bent = known && time - this.knownAt < ARM_STAYS_MS ? angleDiff(known.angle, m.angle) : 0;
+      const bent = known && time - this.armSeenAt < ARM_STAYS_MS ? angleDiff(this.armAngle, m.angle) : 0;
       if (Math.abs(bent) > BENDING && Math.abs(bent) < MAX_BEND) {
-        this.state.angle = known!.angle;
+        this.state.angle = this.armAngle;
         this.bend = bent;
         this.measured = 1;
       }
@@ -592,7 +606,17 @@ export class WristTracker {
         tolerance: 0.25 - 0.07 * this.gauge.confidence,
       });
       if (!edges || edges.quality < minQuality) return null;
-      return { edges: { ...edges, offset: edges.offset + aside }, angle };
+      const offset = edges.offset + aside;
+      if (fix) {
+        // a shadow or the edge of a table next to the arm: the hand would grow out of the arm's side
+        const along = angle + Math.atan(edges.slope);
+        const dx = fix.measured.x - (state.x + Math.sin(angle) * offset);
+        const dy = fix.measured.y - (state.y - Math.cos(angle) * offset);
+        const apart = Math.abs(Math.sin(along) * dx - Math.cos(along) * dy);
+        const bent = Math.abs(angleDiff(fix.measured.angle, along));
+        if (apart > (MAX_ASIDE + MAX_ASIDE_BENT * bent) * halfWidth * state.pxPerMeter) return null;
+      }
+      return { edges: { ...edges, offset }, angle };
     };
     const straight = look(0, 0, this.taper, MIN_EDGE_QUALITY);
     // without the hand, the pose comes from an earlier view of the arm, and its direction is known
@@ -614,7 +638,8 @@ export class WristTracker {
     if (best) return best;
     for (const slip of SLIPS) for (const taper of TAPERS) consider(look(0, slip, taper, MIN_EDGE_QUALITY));
     if (best) return best;
-    for (const bend of BENDS) for (const taper of TAPERS) consider(look(bend, 0, taper, MIN_BENT_QUALITY));
+    const minQuality = this.measured < UNMEASURED ? MIN_FRESH_QUALITY : MIN_BENT_QUALITY;
+    for (const bend of BENDS) for (const taper of TAPERS) consider(look(bend, 0, taper, minQuality));
     return best ?? straight;
   }
 
